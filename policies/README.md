@@ -31,7 +31,6 @@ while every worker is full. They write the same columns, so load only one.
 | `pin` | launch on the named worker | `worker` |
 | `drain-migrate` | move a draining worker's turns to the least loaded | `worker` |
 | `rebalance` | move turns off a worker running two more than another | `worker` |
-| `replicate` | keep each cached run on two decode workers | |
 | `noop` | writes nothing | |
 
 A turn that holds handles or is tied to its worker is never moved.
@@ -79,12 +78,11 @@ policy::export!(Deadline);
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown
-wasm-tools component new target/wasm32-unknown-unknown/release/deadline.wasm -o deadline.wasm
 ```
 
 ```toml
 [runtime]
-worker_policy = "/path/to/deadline.wasm"
+worker_policy = "<deadline>/target/wasm32-unknown-unknown/release/deadline.wasm"
 ```
 
 SIGHUP reloads the policy the config names.

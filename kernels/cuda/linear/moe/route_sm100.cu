@@ -51,8 +51,7 @@ enum : int {
     kSoftplus = 2,  // moe_topk_ranked<_, true>: DeepSeek-V4's sqrt-softplus
 };
 
-// `pie::linear::moe_gate_tc5`'s arguments past its tensor maps (host mirror:
-// route.rs `GateParams`).
+// `pie_moe_gate_tc5`'s arguments past its tensor maps.
 struct Params {
     const float* bias;  // the ranked scorings' correction bias, f32 an expert, or null
     const bf16* gain;   // the softmax's per-expert gain, or null
@@ -445,13 +444,6 @@ __device__ __forceinline__ void moe_gate_tc5_body(
             p.weights[static_cast<long long>(row) * K + lane] = w;
         }
     }
-}
-
-template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>
-__global__ __launch_bounds__(gate_tc5::kThreads, 1) void moe_gate_tc5(
-    const __grid_constant__ tc5::TmaMap map_w, const __grid_constant__ tc5::TmaMap map_x,
-    const gate_tc5::Params p) {
-    windowed<&moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>>(p.win, &map_w, &map_x, p);
 }
 
 template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>

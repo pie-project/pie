@@ -20,7 +20,7 @@
 //! twice that share, 3% of the spread. A join that lands a leg's rows wrong
 //! moves the logits by whole units, a leg of 16 rows as well as one of 6144.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::common::{drawn, fnv, laid};
 use backend_cuda::{Lane, Shell};
@@ -33,51 +33,6 @@ use poem_ir::Trace;
 /// A dense model whose package states q, k and v apart.
 const ROW: &str = "qwen3(size=0p6b)-bf16-kv-bf16";
 const CEILING: u32 = 256;
-const PAGE: u32 = 16;
-
-/// A load's scratch checkpoint, removed when it drops: at the load's end,
-/// or as a panic anywhere past its creation unwinds.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Where this process's scratch checkpoints lie: `pie-pack/<pid>` under the
-/// temp dir. A process killed mid-load (a timeout, a signal) drops nothing,
-/// so the first load sweeps every other process's directory whose process
-/// is gone (and the flat `pie-pack-<tag>-<pid>` directories this test laid
-/// before), each some GB.
-fn scratch_root() -> &'static Path {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let temp = std::env::temp_dir();
-        let parent = temp.join("pie-pack");
-        let gone = |pid: &str| {
-            pid.parse::<u32>().is_ok_and(|pid| {
-                pid != std::process::id()
-                    && Path::new("/proc").is_dir()
-                    && !Path::new("/proc").join(pid.to_string()).exists()
-            })
-        };
-        for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
-            if gone(&entry.file_name().to_string_lossy()) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-        for entry in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = name.strip_prefix("pie-pack-")
-                && rest.rsplit_once('-').is_some_and(|(_, pid)| gone(pid))
-            {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-        parent.join(std::process::id().to_string())
-    })
-}
 
 /// A plane's bf16 values, by its name. A head's q and k norms scale by a
 /// quarter: at one, Gemma 4's 256-wide heads under its unit softmax scale
@@ -170,15 +125,11 @@ fn load(
     trace: &Trace,
     joins: &[Join],
     unjoined: &Trace,
-    tag: &str,
+    _tag: &str,
     overrides: Option<&str>,
-) -> (Shell, Scratch) {
-    let dir = scratch_root().join(tag);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("the scratch directory");
-    // Held from here, so a panic in the write or the load removes it too.
-    let scratch = Scratch(dir.clone());
-    let container = dir.join("model.zt");
+) -> (Shell, tempfile::TempDir) {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let container = scratch.path().join("model.zt");
     write_checkpoint(&container, trace, joins, unjoined);
     let source = ztensor::Source::open(&container).expect("the fixture opens");
     let contract: ModelContract =
@@ -186,21 +137,9 @@ fn load(
             .expect("a container of the plan's own planes is read by its own names");
     drop(source);
     let staged = Shell::stage(backend_cuda::Boot {
-        trace: trace.clone(),
-        contract: &contract,
-        checkpoint: &container,
-        budget: Budget::new(1, CEILING),
-        patches: None,
-        voxels: None,
-        page_size: PAGE,
-        context: CEILING,
-        slots: 1,
         // The one sequence's tokens, whatever the model's state slots take
         // beside them (a hybrid's records outgrow a fixed pool's bytes).
         kv_budget: Some(backend_cuda::store::KvSize::Tokens(u64::from(CEILING))),
-        allowance: engine::Allowance::WHOLE,
-        context_declared: false,
-        ordinal: 0,
         // Eager: what a joined weight answers is the question, not how a
         // body records it, and capturing every composition of eleven rows
         // twice was most of this test's time.
@@ -209,13 +148,14 @@ fn load(
             chip: overrides.map(backend_cuda::chip::profile),
             ..backend_cuda::Knobs::default()
         },
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
-        residency: backend_cuda::experts::Plan::default(),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            trace.clone(),
+            &contract,
+            &container,
+            Budget::new(1, CEILING),
+            CEILING,
+            1,
+        )
     })
     .expect("the model loads");
     (staged.finish().expect("the model arms"), scratch)

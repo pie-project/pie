@@ -5,9 +5,9 @@
 //! card's own profile (generated regions on, replay on) and fires every
 //! prompt width, finite.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::{contract_of, write_planes};
+use crate::common::contract_of;
 use backend_cuda::Lane;
 use poem::star::{Program, Source};
 use poem::{Dtype, Platform, Request};
@@ -32,14 +32,6 @@ const CONTEXT: u32 = 1024;
 /// The prompt widths fired: a decode's one row, and prefills past a
 /// drafted block.
 const WIDTHS: [u32; 3] = [1, 7, 41];
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The V4.1 miniature's program as [`RESTATED`] restates it: every other
 /// statement as the miniature makes it.
@@ -76,28 +68,17 @@ fn serves(artifact: &Path, trace: &Trace) -> Result<(), String> {
     let prospect = backend_cuda::weights::prospect(trace, &contract, artifact, target)
         .map_err(|why| why.to_string())?;
     let mut shell = backend_cuda::Shell::load(backend_cuda::Boot {
-        voxels: None,
         patches: backend_cuda::tune::patches(trace, 1),
-        trace: trace.clone(),
-        contract: &contract,
-        checkpoint: artifact,
-        budget: Budget::new(1, CEILING),
-        page_size: 16,
-        context: CONTEXT,
-        slots: 1,
         kv_budget: None,
-        allowance: engine::Allowance::WHOLE,
-        context_declared: false,
-        ordinal: 0,
-        // The card's own profile: its generated regions, and replay.
-        knobs: backend_cuda::Knobs::default(),
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
         residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            trace.clone(),
+            &contract,
+            artifact,
+            Budget::new(1, CEILING),
+            CONTEXT,
+            1,
+        )
     })
     .map_err(|why| why.to_string())?;
     for width in WIDTHS {
@@ -133,20 +114,7 @@ fn a_bounded_replay_serves_under_generated_regions() {
         )),
         "the miniature's decoder layers replay"
     );
-    let dir = std::env::temp_dir().join(format!("pie-bounded-replay-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_planes(&floats, &trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::canonical(),
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{} imports: {why}", row.name));
-    drop(std::fs::remove_file(&floats));
+    let (_scratch, artifact, _) = crate::common::imported(&trace, crate::common::write_planes);
     if let Err(why) = serves(&artifact, &trace) {
         panic!("{}: {why}", row.name);
     }

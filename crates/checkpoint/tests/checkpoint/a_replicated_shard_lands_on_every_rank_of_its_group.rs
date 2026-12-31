@@ -39,7 +39,6 @@ fn read_offset(rank: u32, world: u32) -> u64 {
             vec![HEADS, DIM],
             Encoding::Raw(DType::F32),
         )],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let target = StorageTarget {

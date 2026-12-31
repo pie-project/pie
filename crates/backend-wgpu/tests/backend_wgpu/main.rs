@@ -9,6 +9,7 @@ mod backend {
     pub use backend_wgpu::api::DeviceBoot;
     pub use backend_wgpu::device::{Api, Buffer, Context, Pipelines};
     pub use backend_wgpu::encode::Sink;
+    pub use backend_wgpu::open;
 
     pub type Handles = backend_gpu::Handles<Api>;
     pub type Shell = backend_gpu::serve::Shell<Api>;
@@ -39,9 +40,7 @@ mod backend {
 
     /// Where the logits gates write their rows, keep their fixtures, and
     /// read the pool's chunk size.
-    pub const LOGITS: &str = "PIE_WGPU_LOGITS";
     pub const FIXTURES: &str = "PIE_WGPU_FIXTURES";
-    pub const CHUNK: &str = "PIE_WGPU_CHUNK";
 
     /// What a test's load takes: `[engine.memory] budget_device` is
     /// stated, so a test takes no more than this of a device it shares.
@@ -111,11 +110,8 @@ mod attn;
 mod built_at_load;
 #[path = "../../../backend-gpu/suite/coded.rs"]
 mod coded;
-#[path = "../../../backend-gpu/suite/collective/mod.rs"]
-mod collective;
 #[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
-mod deferred_passes;
 #[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
 mod elemwise;
 #[path = "../../../backend-gpu/suite/folds.rs"]

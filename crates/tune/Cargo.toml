@@ -28,7 +28,6 @@ backend-metal = { path = "../backend-metal", optional = true }
 backend-vulkan = { path = "../backend-vulkan", optional = true }
 backend-wgpu = { path = "../backend-wgpu", optional = true }
 backend-xla = { path = "../backend-xla", optional = true }
-backend-cerebras = { path = "../backend-cerebras", optional = true }
 
 [dev-dependencies]
 poem = { package = "pie-poem", path = "../poem" }
@@ -44,7 +43,6 @@ metal = ["dep:backend-metal"]
 vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan"]
 wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
 xla = ["dep:backend-xla"]
-cerebras = ["dep:backend-cerebras"]
 
 [lints]
 workspace = true

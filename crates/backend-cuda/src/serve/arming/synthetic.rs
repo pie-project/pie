@@ -306,7 +306,7 @@ impl Shell {
         let rules = crate::voxels::ClipRules::of(&self.trace, makers, &runs);
         [clips, 1]
             .into_iter()
-            .take(if clips == 1 { 1 } else { 2 })
+            .take(clips.min(2) as usize)
             .find_map(|clips| lay(clips).filter(|laid| keep(&rules, laid)))
     }
 
@@ -397,7 +397,6 @@ impl Shell {
                 group: None,
                 inputs: &[],
                 reports: 0,
-                tap: None,
             })
             .collect()
     }
@@ -847,7 +846,7 @@ mod tests {
             .unwrap()
             .trace("flux2.poem", poem::Platform::Cuda, &Knobs::default())
             .unwrap();
-        poem_compiler::regime::desugar_with_defaults(&mut trace, &[]).unwrap();
+        poem_compiler::regime::desugar_with_defaults(&mut trace).unwrap();
         let classes = poem_ir::check::classes::resolve_classes(&trace).unwrap();
         let patchify = trace
             .nodes

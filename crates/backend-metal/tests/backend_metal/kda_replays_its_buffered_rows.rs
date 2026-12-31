@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! KDA over a buffering fire's extended rows against a host reference: a
 //! lane's carried rows re-stepped ahead of its own, each lane committing a
 //! prefix, the own rows' keys and corrected values landed; and a beam
@@ -103,11 +101,10 @@ fn gates(h: usize, f: &[f32], decay: &Decay) -> Vec<f32> {
 
 #[test]
 fn kda_replays_its_buffered_rows() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     replays(&device, -5.0);
     replays(&device, 0.0);
 }

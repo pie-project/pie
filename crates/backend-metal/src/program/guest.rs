@@ -86,10 +86,10 @@ pub fn guest_state(
     let run = room.run_of(pair_sets).max(room.run_of(&instance_sets));
     let per_instance = state_of(&instance_sets, run, room);
     GuestState {
-        // What a later fire reads as a fire left it (a beam group's state): laid first in the instance's place, copied
-        // down a tier at a park and back byte for byte. A group's state
-        // grows with its beams squared, past an Instance slot's chunk, so it
-        // lies in the place's run of whole chunks rather than the tables.
+        // What a later fire reads as a fire left it (a beam group's state):
+        // laid first in the instance's place. A group's state grows with its
+        // beams squared, past an Instance slot's chunk, so it lies in the
+        // place's run of whole chunks rather than the tables.
         resident,
         // The instance's value scratch after it, dead between fires: one
         // arm (today's arms folded in), the place's packing slack with it.

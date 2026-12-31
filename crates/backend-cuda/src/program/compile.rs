@@ -1133,6 +1133,14 @@ impl Cache {
         let missing: Vec<usize> = (0..wanted.len())
             .filter(|&at| cubins[at].is_none())
             .collect();
+        if !missing.is_empty() {
+            tracing::info!(
+                target: engine::starting::TARGET,
+                "compiling {} regions of the standard samplers for this device: a first start \
+                 takes a minute or more over them, later ones read them back",
+                missing.len()
+            );
+        }
         let compiled = ahead(&wanted, &missing, &architecture)?;
         for (at, cubin) in missing.into_iter().zip(compiled) {
             let (key, _, region_index) = &wanted[at];
@@ -1675,8 +1683,9 @@ mod tests {
         a_disabled_cache_is_a_miss_and_not_a_failure();
         a_compiler_out_of_memory_is_retried_not_remembered();
         a_spill_the_device_has_no_room_for_is_refused_by_name();
+        // (hiprtc comes with the driver, which a machine of no card has none of)
         #[cfg(feature = "rocm")]
-        {
+        if rtc_version().is_ok() {
             regions_the_same_but_for_their_names_are_built_once();
             a_region_that_asks_for_scratch_is_refused_by_name();
         }

@@ -205,14 +205,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "replicate"
-version = "0.7.0"
-dependencies = [
- "cluster-defaults",
- "policy",
-]
-
-[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"

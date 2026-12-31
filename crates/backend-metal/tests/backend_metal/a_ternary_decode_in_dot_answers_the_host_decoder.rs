@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! M1b: the Metal PTQ1_0 (ternary, `g128_t3_f16_n`) decode-in-dot kernel must
 //! match the M1a host decoder — which is itself bit-exact against the fork's own
 //! `dequantize_row_ptq1_0`. It proves the Metal read path
@@ -52,11 +50,10 @@ fn bf16_at(bytes: &[u8], i: usize) -> f32 {
 
 #[test]
 fn a_ternary_decode_in_dot_answers_the_host_decoder_every_case() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
 

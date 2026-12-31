@@ -4,10 +4,8 @@
 //! its state; one that keeps a state and names no record is refused still.
 //! Over a dry device.
 
-use std::path::Path;
-
 use backend_xla::serve::InputCell;
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated};
 use poem::ops::{elemwise, ssm};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact};
 use poem_ir::InputAxis;
@@ -45,29 +43,14 @@ fn a_lane_that_keeps_no_state_names_no_record() {
         trace.facts.word(&request)
     };
     let (keeps, plain) = (word("keeps", 3), word("plain", 1));
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        groups: Vec::new(),
-        factors: Default::default(),
-    };
-    let mut shell = Shell::load_dry(
-        Boot {
-            trace: trace.clone(),
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(8, 64),
-            patches: None,
-            page_size: 16,
-            context: 64,
-            slots: 8,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: None,
-        },
+    let mut shell = crate::common::dry(
+        trace.clone(),
+        poem_compiler::Budget::new(8, 64),
         None,
-        false,
+        |boot| {
+            boot.context = 64;
+            boot.slots = 8;
+        },
     )
     .unwrap();
     // What such a lane is staged, the sink's record, lies past every chunk

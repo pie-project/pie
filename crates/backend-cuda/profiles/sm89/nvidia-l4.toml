@@ -4,11 +4,7 @@ api = 1
 device = "NVIDIA L4"
 
 # The L40S file: the same sm_89 kernels, a third of its bandwidth.
-# Bf16 products of 2 to 16 rows may time the few-rows kernel beside
-# cuBLAS's algorithms: a decode's projections of 2 to 8 rows over the
-# catalog's dense models 2-8% faster on it where the tuner picks it.
 [kernel]
-gemm.rows_m = 16
 moe.nvfp4_mma_from = 17
 moe.nvfp4_mma_until = 65536
 gemm.fp8_shadow = true
@@ -21,7 +17,6 @@ sdpa.fa2_live = true
 sdpa.index_mma = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 elemwise.rows_vec = true
 sdpa.merge_warp = true
 sdpa.pool_mma = true
@@ -45,8 +40,6 @@ prefill_lattice_steps = 8
 [provenance]
 measured = [
   "kernel.gemm.fp8_shadow",
-  "kernel.gemm.heuristics",
-  "kernel.gemm.rows_m",
   "kernel.gemm.skinny_rows",
   "kernel.gemm.workspace_mb",
   "kernel.gemv.bf16",

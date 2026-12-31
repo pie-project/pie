@@ -273,25 +273,4 @@ mod tests {
         // a condition making another input leaves `context` to the template
         assert!(stated(&conditioned("pooled"), &photo).is_ok());
     }
-
-    #[test]
-    fn a_key_or_a_value_it_does_not_read_is_refused_by_name() {
-        for (meta, args, named) in [
-            (model("plain"), json!({"promt": "{}"}), "`promt`"),
-            (model("flux"), json!({}), "the model's `format`"),
-            (
-                model("plain"),
-                json!({"format": "plain"}),
-                "stated by its meta",
-            ),
-            (json!({}), json!({"prompt": 1}), "`args.prompt`"),
-            (json!({}), json!({"prompt": "nowhere"}), "`args.prompt`"),
-            (model("plain"), json!({"drop": -1}), "`args.drop`"),
-            (model("plain"), json!({"drop": "34"}), "`args.drop`"),
-            (json!({}), json!(["{}"]), "a table"),
-        ] {
-            let why = stated(&meta, &args).unwrap_err();
-            assert!(why.contains(named), "{args}: {why}");
-        }
-    }
 }

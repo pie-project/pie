@@ -91,6 +91,16 @@ impl Guest {
         }
     }
 
+    /// The guest chunks of `shell`'s pool, its first segment backed.
+    #[cfg(feature = "device")]
+    pub fn in_shell(shell: &mut backend_cuda::Shell) -> Guest {
+        let facts = shell.chunk_facts().expect("the chunk facts");
+        let segments = facts.segments.committed.max(1);
+        let backed = shell.commit_segments(segments);
+        backed.expect("the first segment commits");
+        Guest::of(&facts, segments * facts.segment_chunks)
+    }
+
     /// The guest chunks of `engine`'s pool, its first segment backed.
     pub fn on(engine: &mut dyn Engine, facts: &ChunkFacts) -> Guest {
         let segments = facts.segments.committed.max(1);
@@ -162,6 +172,31 @@ impl Guest {
         let place = self.take_state(state.per_pair, state);
         self.pairs.push((pair, place.clone()));
         (scratch, place)
+    }
+
+    /// Where a bind of `program` on `shell` at `extents` lies: its tables, the
+    /// rings but those `registered` covers, its scratch and its pair's.
+    #[cfg(feature = "device")]
+    pub fn seat(
+        &mut self,
+        shell: &backend_cuda::Shell,
+        program: engine::ProgramId,
+        extents: eta_exec::Extents,
+        registered: impl Fn(u32) -> bool,
+    ) -> backend_cuda::program::Slots {
+        let facts = shell.program_facts(program).expect("the program's facts");
+        let state = shell.guest_state(program, extents);
+        let state = state.expect("the program's guest state");
+        let (instance, rings) = self.slots(&facts, registered);
+        let (scratch, pair) = self.places((program, extents), &state);
+        backend_cuda::program::Slots {
+            instance_chunks: None,
+            instance,
+            rings,
+            scratch,
+            pair,
+            pair_generation: 0,
+        }
     }
 
     fn take_state(&mut self, bytes: u64, state: &GuestState) -> ScratchPlace {
@@ -279,4 +314,21 @@ pub fn alone_plane() -> backend_cuda::ProgramPlane {
         bytes,
     });
     plane
+}
+
+/// `bound` as an engine takes it, under `program_hash`.
+pub fn registration(
+    bound: &eta_ir::validate::BoundTrace,
+    program_hash: u64,
+) -> engine::ProgramRegistration {
+    use eta_compiler::codegen::program::{Backend, emit_program};
+    let stages = eta_compiler::plan::compile_bound(bound);
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    engine::ProgramRegistration {
+        program_hash,
+        emitted_kernels: emit_program(backend, &stages, bound),
+        emitter_version: backend.emitter_version(),
+        launch: eta_compiler::codegen::launch::build(bound, &stages),
+        ..Default::default()
+    }
 }

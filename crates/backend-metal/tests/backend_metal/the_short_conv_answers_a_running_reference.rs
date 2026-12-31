@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! The short conv (`ssm.short_conv`, no activation, its input added back or
 //! the conv alone) answers a running reference: each lane's rows convolved from its carried state as a decode
 //! runs them, a prompt's rows at once and a step's one, with and without each
@@ -83,10 +82,10 @@ fn reference(
 
 #[test]
 fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let upload = |bytes: &[u8]| {

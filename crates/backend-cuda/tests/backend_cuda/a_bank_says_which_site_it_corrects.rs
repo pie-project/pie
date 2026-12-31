@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use backend_cuda::blob::{Adapters, Site};
 use backend_cuda::{BankSeat, layer_of, role_of, site_of};
@@ -7,16 +7,6 @@ const LAYERS: u64 = 2;
 const BANK_RANK: u64 = 4;
 const HIDDEN: u64 = 8;
 const ELEM: u64 = 2;
-
-fn scratch(what: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_nanos())
-        .unwrap_or(0);
-    let at = std::env::temp_dir().join(format!("pie-site-{what}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&at).expect("a scratch directory");
-    at
-}
 
 fn pair(prefix: &str) -> [BankSeat; 2] {
     let slot = BANK_RANK * HIDDEN * ELEM;
@@ -69,11 +59,12 @@ fn write_adapter(mount: &Path, name: &str, rank: u64, site: Option<&str>) {
     std::fs::write(dir.join("b.bin"), &ramp).expect("a B plane");
 }
 
-fn mounted(what: &str) -> (PathBuf, Adapters) {
-    let mount = scratch(what);
+fn mounted() -> (tempfile::TempDir, Adapters) {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let mount = scratch.path().to_path_buf();
     let mut adapters = Adapters::new(4, 0);
     adapters.mount(Some(mount.clone()));
-    (mount, adapters)
+    (scratch, adapters)
 }
 
 #[test]
@@ -103,8 +94,8 @@ fn both_spellings_of_a_bank_name_parse() {
 }
 
 fn a_manifest_that_states_a_site_lands_into_that_sites_banks() {
-    let (mount, adapters) = mounted("stated");
-    write_adapter(&mount, "alice-v2", 2, Some("o"));
+    let (mount, adapters) = mounted();
+    write_adapter(mount.path(), "alice-v2", 2, Some("o"));
     let (built, fingerprint) = adapters
         .planes("alice-v2", &sited())
         .expect("a manifest at the site the text names");
@@ -131,9 +122,9 @@ fn a_manifest_that_states_a_site_lands_into_that_sites_banks() {
 }
 
 fn a_site_the_shell_cannot_serve_is_refused_by_name() {
-    let (mount, adapters) = mounted("refused");
+    let (mount, adapters) = mounted();
 
-    write_adapter(&mount, "typo", 2, Some("mixer"));
+    write_adapter(mount.path(), "typo", 2, Some("mixer"));
     let why = adapters
         .planes("typo", &sited())
         .expect_err("`mixer` is not a site");
@@ -144,7 +135,7 @@ fn a_site_the_shell_cannot_serve_is_refused_by_name() {
     );
     assert!(said.contains("`gate_up`"), "and the vocabulary: {said}");
 
-    write_adapter(&mount, "elsewhere", 2, Some("q"));
+    write_adapter(mount.path(), "elsewhere", 2, Some("q"));
     let why = adapters
         .planes("elsewhere", &sited())
         .expect_err("`q` is not a site these banks correct");
@@ -158,7 +149,7 @@ fn a_site_the_shell_cannot_serve_is_refused_by_name() {
         "and the banks this load declares: {said}"
     );
 
-    write_adapter(&mount, "unstated", 2, None);
+    write_adapter(mount.path(), "unstated", 2, None);
     let why = adapters
         .planes("unstated", &sited())
         .expect_err("no site is not `o`");

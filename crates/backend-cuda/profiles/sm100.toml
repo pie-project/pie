@@ -7,8 +7,6 @@ assumes = { cc = 100 }
 # Each line's measured win is in the commit that set it.
 [kernel]
 gemv.bf16 = "narrow"
-# A latent prefill from 256 rows runs expanded, as vLLM's MLA prefill does.
-mla.expanded_from = 256
 # Block-FP8 projections: a GEMV up to 4 rows, mma.sync up to 8 at K up to
 # 5120 (GLM-5.3's 6144-wide q_a, kv_a and indexer key lead on tcgen05: FP8
 # bs8 1.67-1.78 -> 1.55-1.58 ms; DeepSeek-V4/V4.1 and GLM-5.3-Flash keep it).
@@ -16,11 +14,10 @@ gemm.fp8_gemv_until = 4
 gemm.fp8_mma_gemv_until = 8
 gemm.fp8_mma_k_until = 5120
 # DeepSeek-V4's attention: pool on mma.sync, prefill from 512 rows and
-# decode up to 64 in one launch, V4.1's bounded replay, its FP4 pass from 32.
+# decode up to 64 in one launch, V4.1's bounded replay.
 sdpa.pool_mma = true
 sdpa.compressed_prefill_from = 512
 sdpa.compressed_replay = true
-sdpa.compressed_fp4_pass_from = 32
 sdpa.compressed_decode_until = 64
 # GLM-5.3's DSA on tcgen05; a row under its selection size read dense.
 sdpa.mla_sparse = true
@@ -30,8 +27,6 @@ sdpa.index_tc5 = true
 # V4.1's FP4 index keys scored as they are on the block-scaled MMA, at any
 # row count.
 sdpa.index_fp4_tc5 = true
-# The hyper-connection pre-mix norm emits the next fp8 GEMM's operand.
-elemwise.norm_emit = true
 # Routed bf16 selects on the tcgen05 grouped GEMM.
 moe.tc5           = true
 # Gated delta: the fused scan, one tcgen05 prefill launch, bf16 output.
@@ -84,21 +79,12 @@ sdpa.decode.gqa_cluster = 8
 # Muse Spark's bs64 decode attention 328 -> 288 us a step, gpt-oss-120b's
 # 7-8 us a step at bs1/8/64 (bs8 Muse even).
 sdpa.decode.gqa_deep_64 = true
-# Routed MLPs kept by expert with the GLU in the gate-up epilogue: W4A4
-# always, W4A8 from 512 tokens.
-moe.w4a4_fused_from = 1
-# A narrow W4A4 fire lays its routes out and quantizes them in one launch.
-moe.w4a4_fused_layout = true
 # A decode's routed units dealt evenly over the fewest CTAs that keep their
 # waves, from three waves (two waves' short units hide their latency on the
 # SMs it would retire); the routing held for the bank's experts alone, the
 # room to the ring.
 moe.even_waves_from = 3
 moe.routes_sized = true
-# A decode's normed routed gather (Muse Spark's) with eight routes in flight a
-# round up to 128 tokens; past them its one block a multiprocessor costs waves.
-moe.gather_ahead_until = 128
-moe.w4a8_fused_from = 512
 # A routed MLP up to 4608 routes in one persistent launch, the mega-MoE
 # (DeepSeek-V4's W4A8 experts, bf16 banks): past 768 V4-Flash tokens the
 # fused grouped GEMMs stream faster.
@@ -116,8 +102,6 @@ moe.nvfp4_mma_until = 8192
 # (DeepSeek-V4-Flash's 4096 by 256 router, 6 picks: 1.1x at 1 row, 1.6-1.7x
 # at 16-64, 1.3x at 256; past it the product and the router apart).
 moe.gate_tc5_until = 256
-# Tactic timing charges a split's reduce launch 2 us, at every row count.
-gemm.split_launch_ns = 2000
 # Dense tcgen05 GEMMs raster 16 tiles a band.
 gemm.tc5_raster = 16
 
@@ -125,9 +109,6 @@ gemm.tc5_raster = 16
 # programmatic dependents.
 gemm.tc5_split_tickets = 8
 pdl = true
-
-# Bf16 products of 2 to 8 rows may time the few-rows kernel.
-gemm.rows_m = 8
 
 [compiler]
 # A join's independent chains, and up to 256 rows every region, on side

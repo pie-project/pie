@@ -741,14 +741,6 @@ pub struct PagePlane {
 
 const _: () = assert!(size_of::<PagePlane>() == 16);
 
-/// The fault a lane's page list states in its fault word: an entry past its
-/// set's reserve, a list shorter than the pages it reads, a row written below
-/// the set's frozen slots, a copy out of its bounds (`channel.cu`).
-pub const PAGES_PAST_RESERVE: u32 = 1;
-pub const PAGES_SHORT: u32 = 2;
-pub const PAGES_BELOW_FLOOR: u32 = 3;
-pub const PAGES_COPY_BOUNDS: u32 = 4;
-
 const PAGES_BLOCK: u32 = 128;
 
 /// Copies each of `run_count` [`PageCopyRun`]s at `runs` over its planes of
@@ -904,14 +896,6 @@ pub struct BeamStepRun {
 
 const _: () = assert!(size_of::<BeamStepRun>() == 88);
 
-/// A lane's parent past its group (`beam_step`).
-pub const PAGES_PARENT: u32 = 5;
-/// A fire found fewer free pages than it hands out (exact sizing makes it
-/// unreachable: a bug where it happens).
-pub const PAGES_EXHAUSTED: u32 = 6;
-/// A group wider than its step was laid for (`beam_step`'s `width`).
-pub const PAGES_TOO_WIDE: u32 = 7;
-
 /// The u32 words of a group's state header (primed, fires run, the pool's
 /// pages at the last fire, the common slot), before its lists
 /// (`PIE_BEAM_HEADER`).
@@ -965,7 +949,7 @@ pub fn beam_max_lanes(ctx: &Ctx) -> u32 {
 
 /// Runs each of `run_count` [`BeamStepRun`]s at `runs`, a block a group, its
 /// tables laid for groups of up to `width` beams (a wider one faults its
-/// lanes [`PAGES_TOO_WIDE`]).
+/// lanes `PIE_PAGES_TOO_WIDE`).
 pub fn beam_step(ctx: &Ctx, runs: DevicePtr, run_count: u32, width: u32) -> Result<(), Error> {
     const OP: &str = "channel.beam_step";
     if run_count == 0 {

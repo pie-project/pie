@@ -4,7 +4,7 @@
 #[test]
 fn a_launch_reads_the_attributes_its_kernel_declares() {
     use poem_compiler::kernels::{builtin_patterns, builtin_specs, undeclared_attrs};
-    let found: Vec<String> = ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"]
+    let found: Vec<String> = ["cuda", "rocm", "metal", "vulkan", "wgpu", "xla"]
         .into_iter()
         .flat_map(|target| undeclared_attrs(builtin_patterns(target), builtin_specs(target)))
         .collect();

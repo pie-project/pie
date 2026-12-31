@@ -111,22 +111,6 @@ impl Shell {
         Ok(id)
     }
 
-    /// See `Engine::rebind_slots`: every frame lands first, so no fire in
-    /// flight reads the old refs' addresses.
-    pub fn rebind_slots(&mut self, rebind: &engine::Rebind) -> Result<()> {
-        self.drain()?;
-        match rebind {
-            engine::Rebind::Instance { id, adapter, .. } if !adapter.is_empty() => {
-                self.rebind_adapter(*id, adapter)?;
-            }
-            engine::Rebind::Parked { id, .. } => {
-                self.park_adapter(*id);
-            }
-            _ => {}
-        }
-        self.programs.rebind_slots(&self.pools, rebind)
-    }
-
     /// What an instance of `program_id` holds in pool slots
     /// (`Engine::program_facts`).
     pub fn program_facts(&self, program_id: engine::ProgramId) -> Result<engine::ProgramFacts> {
@@ -193,23 +177,6 @@ impl Shell {
             return Ok(self.programs.instance_mut(instance_id));
         }
         self.program_instance(instance_id)
-    }
-
-    /// Whether instance `id` keeps two passes in flight (tests: which
-    /// instances a take may leave flying).
-    #[must_use]
-    pub fn programs_runs_ahead(&self, id: engine::InstanceId) -> bool {
-        self.programs.runs_ahead(id)
-    }
-
-    /// Frames in flight carrying instance `id` (tests: what a take left
-    /// flying).
-    #[must_use]
-    pub fn frames_carrying(&self, id: engine::InstanceId) -> usize {
-        self.inflight
-            .iter()
-            .filter(|flight| flight.attached.iter().any(|(held, _)| *held == id))
-            .count()
     }
 
     /// Releases a registered program no instance binds.
@@ -308,7 +275,6 @@ impl Shell {
             && landing.refs == slots
         {
             landing.holders.insert(instance);
-            landing.active_holders.insert(instance);
             self.held_landing.insert(instance, key);
             return Ok(landing.id);
         }
@@ -323,9 +289,8 @@ impl Shell {
         let landing = Landing {
             id,
             refs: slots.to_vec(),
-            planes,
+            banks: planes.into_iter().map(|(bank, _)| bank).collect(),
             holders: std::iter::once(instance).collect(),
-            active_holders: std::iter::once(instance).collect(),
         };
         self.point_landing(&landing)?;
         let key = self.next_landing;
@@ -370,7 +335,7 @@ impl Shell {
 
     /// Points a landing's id at its slots in every bank's table.
     pub(super) fn point_landing(&mut self, landing: &Landing) -> Result<()> {
-        for ((bank, _), &slot) in landing.planes.iter().zip(&landing.refs) {
+        for (bank, &slot) in landing.banks.iter().zip(&landing.refs) {
             let (buffer, offset, _, _) =
                 self.pools.slot_place(crate::store::layout::ADAPTER, slot)?;
             let address = buffer.address_at(offset).ok_or_else(|| Fault::Unbound {
@@ -381,29 +346,6 @@ impl Shell {
         Ok(())
     }
 
-    /// Marks `instance` parked on its adapter landing: when the last active
-    /// holder parks, releases active slot mapping and points back at zero plane.
-    pub fn park_adapter(&mut self, instance: engine::InstanceId) {
-        let Some(&key) = self.held_landing.get(&instance) else {
-            return;
-        };
-        let Some(landing) = self.landings.get_mut(&key) else {
-            return;
-        };
-        landing.active_holders.remove(&instance);
-        if landing.active_holders.is_empty() {
-            if let Some(&first) = landing.refs.first()
-                && self.active_landings.get(&first) == Some(&key)
-            {
-                self.active_landings.remove(&first);
-            }
-            landing.refs.clear();
-            for (bank, _) in &landing.planes {
-                let _ = self.weights.point(bank, landing.id, None);
-            }
-        }
-    }
-
     /// `instance` lets go of its adapter: the last holder's close forgets
     /// the landing and its id (the runtime frees the slots).
     pub fn detach_adapter(&mut self, instance: engine::InstanceId) {
@@ -412,82 +354,19 @@ impl Shell {
         };
         if let Some(landing) = self.landings.get_mut(&key) {
             landing.holders.remove(&instance);
-            landing.active_holders.remove(&instance);
-            if landing.holders.is_empty() {
-                if let Some(landing) = self.landings.remove(&key) {
-                    if let Some(&first) = landing.refs.first()
-                        && self.active_landings.get(&first) == Some(&key)
-                    {
-                        self.active_landings.remove(&first);
-                    }
-                    for (bank, _) in &landing.planes {
-                        let _ = self.weights.point(bank, landing.id, None);
-                    }
-                }
-            } else if landing.active_holders.is_empty() {
+            if landing.holders.is_empty()
+                && let Some(landing) = self.landings.remove(&key)
+            {
                 if let Some(&first) = landing.refs.first()
                     && self.active_landings.get(&first) == Some(&key)
                 {
                     self.active_landings.remove(&first);
                 }
-                landing.refs.clear();
-                for (bank, _) in &landing.planes {
+                for bank in &landing.banks {
                     let _ = self.weights.point(bank, landing.id, None);
                 }
             }
         }
-    }
-
-    /// `instance`'s adapter now lies in `slots` (parked and back, or moved):
-    /// re-writes from the clean host copy if not already resident at `slots`,
-    /// and points its id there.
-    pub fn rebind_adapter(&mut self, instance: engine::InstanceId, slots: &[u32]) -> Result<()> {
-        let Some(&key) = self.held_landing.get(&instance) else {
-            return Ok(());
-        };
-        if slots.is_empty() {
-            return Ok(());
-        }
-        let Some(landing) = self.landings.get(&key) else {
-            return Ok(());
-        };
-        if landing.refs == slots && !landing.active_holders.is_empty() {
-            if let Some(landing) = self.landings.get_mut(&key) {
-                landing.active_holders.insert(instance);
-            }
-            return Ok(());
-        }
-        let already_live = self
-            .active_landings
-            .get(&slots[0])
-            .and_then(|k| self.landings.get(k))
-            .is_some_and(|other| other.refs == slots && !other.active_holders.is_empty());
-        let old_first = landing.refs.first().copied();
-        let planes = landing.planes.clone();
-        if !already_live {
-            self.write_adapter_slots(slots, &planes)?;
-        }
-        if let Some(old_first) = old_first
-            && self.active_landings.get(&old_first) == Some(&key)
-        {
-            self.active_landings.remove(&old_first);
-        }
-        let Some(landing) = self.landings.get_mut(&key) else {
-            return Ok(());
-        };
-        landing.refs = slots.to_vec();
-        landing.active_holders.insert(instance);
-        let id = landing.id;
-        self.active_landings.entry(slots[0]).or_insert(key);
-        for ((bank, _), &slot) in planes.iter().zip(slots) {
-            let (buffer, offset, _, _) =
-                self.pools.slot_place(crate::store::layout::ADAPTER, slot)?;
-            let address = buffer.address_at(offset).ok_or_else(|| Fault::Unbound {
-                what: format!("a GPU address for `Adapter` slot {slot}"),
-            })?;
-            self.weights.point(bank, id, Some(address))?;
-        }
-        Ok(())
     }
 
     #[must_use]

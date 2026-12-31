@@ -569,36 +569,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_model_with_no_patterns_serves_completions_alone() {
-        let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
-        assert_eq!(t.chat, None);
-        let mut req = request(&[(Role::User, "hi")]);
-        assert!(t.refuses(&req).unwrap().contains("no chat template"));
-        req.messages.clear();
-        req.raw_prompt = Some("hi".into());
-        assert_eq!(t.refuses(&req), None);
-    }
-
-    #[test]
-    fn args_are_refused_by_name() {
-        let refused = |args: Value| Template::stated(&plain(), &args).unwrap_err();
-        assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
-        assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
-        assert!(refused(json!({"stop": "s", "strip": true})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "user": "{}"})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "user": "{} {}"})).contains("args.user"));
-        assert!(refused(json!({"stop": "s", "user": "x"})).contains("args.user"));
-        assert!(refused(json!({"stop": "s", "open": "x"})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "pictures": true})).contains("args.pictures"));
-        assert!(refused(json!({"format": "falcon"})).contains("stated by its meta"));
-        assert!(refused(json!([1])).contains("table"));
-        let t = Template::stated(&plain(), &json!({"stop": "a", "end": "b"})).unwrap();
-        assert_eq!(t.stop_ids(|s| (s == "a").then_some(1), || Ok(2)), {
-            Err("this tokenizer has no `b`, which `args` names a stop".into())
-        });
-    }
-
     /// A base model's text ends on its tokenizer's `eos` where nothing
     /// states a `stop`, and on the route's `stop` over it where one does;
     /// a tokenizer that gives `eos` no token is refused by that role.

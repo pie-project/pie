@@ -7,9 +7,9 @@
 //! answer alone, and the first decodes on after as its twin that never had
 //! a neighbour does.
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
 use poem::{

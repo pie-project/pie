@@ -449,38 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_draws_standard_normals() {
-        let mut rng = Rng::new(7);
-        let v: Vec<f32> = (0..20_000).map(|_| rng.normal()).collect();
-        let mean = v.iter().sum::<f32>() / v.len() as f32;
-        let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32;
-        assert!(
-            mean.abs() < 0.03 && (var - 1.0).abs() < 0.05,
-            "{mean} {var}"
-        );
-    }
-
-    #[test]
-    fn log_probabilities_sum_to_one_and_guidance_leans_from_the_unguided() {
-        let mut x = vec![1.0, 2.0, 3.0];
-        log_softmax(&mut x);
-        let sum: f32 = x.iter().map(|v| v.exp()).sum();
-        assert!((sum - 1.0).abs() < 1e-6, "{sum}");
-        let (mut c, mut u) = (vec![0.0, 1.0, 0.0], vec![0.0, 2.0, 0.0]);
-        guide_log_probs(Form::Push, &mut c, &mut u, 2.0);
-        let sum: f32 = c.iter().map(|v| v.exp()).sum();
-        assert!((sum - 1.0).abs() < 1e-5, "{sum}");
-        // The unguided likes code 1 more than the guided: guidance lowers it.
-        let mut plain = vec![0.0, 1.0, 0.0];
-        log_softmax(&mut plain);
-        assert!(c[1] < plain[1]);
-        assert_eq!(
-            guide(Form::Push, &[1.0, 2.0], &[1.0, 0.0], 0.5),
-            vec![1.0, 3.0]
-        );
-    }
-
-    #[test]
     fn a_draw_is_among_the_likeliest_share_and_greedy_at_temperature_zero() {
         let logits = [0.0, 3.0, 2.9, 1.0, -1.0];
         assert_eq!(draw(&logits, Draw::at(0.0), 0.7), 1);

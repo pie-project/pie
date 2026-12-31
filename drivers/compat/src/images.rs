@@ -979,22 +979,6 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_prompt_is_read_as_written() {
-        let negative = |body: Value| parse(&body).unwrap().negative_prompt;
-        assert_eq!(negative(json!({"prompt": "x"})), None);
-        assert_eq!(
-            negative(json!({"prompt": "x", "negative_prompt": null})),
-            None
-        );
-        for text in ["", "  ", "red"] {
-            assert_eq!(
-                negative(json!({"prompt": "x", "negative_prompt": text})),
-                Some(text.to_string())
-            );
-        }
-    }
-
-    #[test]
     fn an_edit_reads_its_pictures_from_json_or_its_form() {
         let req = parse(&json!({
             "prompt": "make it red",

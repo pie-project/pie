@@ -41,6 +41,7 @@ def _pat_gdn_step(p):
         p.u32("v_dim"),
     )
     p.export("y", y)
+    p.require("conv_state", req(cache_dtype = dtype.bf16))
     p.require("state", req(cache_dtype = dtype.f32))
 
 pattern_def(
@@ -894,13 +895,11 @@ kernel(
 
 # The gated-delta decode step in one launch (`gdn.hip`
 # `ssm_gdn_step_fused`): the split, the conv over the lane's window and its
-# store, the gates, and the recurrence with its state store, as main's
-# `kernels_rocm::ssm::gdn_step_fused` launched it. Each recurrent pool comes
-# in as its `STATE_ROWS` (the conv window's cut along its channels, the
+# store, the gates, and the recurrence with its state store. Each recurrent
+# pool comes in as its `STATE_ROWS` (the conv window's cut along its channels, the
 # state's along its value heads) then its `RS_WRITE` flag and mask; a fire
 # whose rows the launch cannot take (not a step window, buffered or extended
-# rows) declines at `RS_WRITE` and runs the step as its primitives. Forms
-# over the arm's own copy of the shared chain (`split_arm::ARM_CLONES`).
+# rows) declines at `RS_WRITE` and runs the step as its primitives.
 _ROCM_GDN_HEAD = 128
 _ROCM_GDN_TICKETS = 65536
 

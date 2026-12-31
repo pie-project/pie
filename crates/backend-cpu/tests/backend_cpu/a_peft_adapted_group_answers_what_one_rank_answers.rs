@@ -3,13 +3,13 @@
 //! bit for bit what the model without them does, and they add no `AllReduce`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use backend_cpu::forward::{Output, Values};
-use backend_cpu::{Exchange, Forward, Group};
+use backend_cpu::{Forward, Group};
 use poem::star::{Deploy, Knobs, Program, Source};
 use poem_compiler::testing;
 use poem_ir::{Collective, Dtype, Operation, Platform, Request, Trace};
+
+use crate::ranks::{group, logits};
 
 const MODEL: &str = "peft-tp-micro";
 const HIDDEN: usize = 32;
@@ -69,33 +69,13 @@ fn lowered(sites: &[&str], tp: u32) -> Trace {
     let trace = package()
         .trace(MODEL, Platform::Cuda, &knobs)
         .unwrap_or_else(|e| panic!("{e:#}"));
-    let mut trace = poem_compiler::catalog::lowered(trace, &deploy).expect("peft micro lowers");
-    for decl in &mut trace.values {
-        if let poem_ir::Ty::Tensor { dtype, .. } = &mut decl.ty
-            && *dtype == Dtype::Bf16
-        {
-            *dtype = Dtype::F32;
-        }
-    }
-    trace
-}
-
-fn fnv(name: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in name.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    let trace = poem_compiler::catalog::lowered(trace, &deploy).expect("peft micro lowers");
+    crate::ranks::widened(trace)
 }
 
 fn plane(name: &str, count: usize) -> Vec<f32> {
-    let mut seed = fnv(name);
-    (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 0.25
-        })
+    crate::ranks::drawn(name, count)
+        .map(|unit| unit * 0.25)
         .collect()
 }
 
@@ -118,16 +98,6 @@ fn adapter_planes(tag: &str) -> BTreeMap<String, Vec<f32>> {
             ]
         })
         .collect()
-}
-
-fn logits(outs: Vec<Output>) -> Vec<f32> {
-    match outs.into_iter().find(|o| o.name == "logits") {
-        Some(Output {
-            values: Values::F32(v),
-            ..
-        }) => v,
-        _ => panic!("missing f32 logits output"),
-    }
 }
 
 fn run_one(
@@ -159,23 +129,8 @@ fn run_tp(
     adapter: Option<usize>,
     adapters: &[BTreeMap<String, Vec<f32>>],
 ) -> Vec<Vec<f32>> {
-    let exchange = Exchange::new(ranks);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..ranks)
-            .map(|rank| {
-                let exchange = Arc::clone(&exchange);
-                scope.spawn(move || {
-                    run_one(
-                        trace,
-                        Some(Group { rank, exchange }),
-                        tokens,
-                        adapter,
-                        adapters,
-                    )
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    group(ranks, |rank| {
+        run_one(trace, Some(rank), tokens, adapter, adapters)
     })
 }
 

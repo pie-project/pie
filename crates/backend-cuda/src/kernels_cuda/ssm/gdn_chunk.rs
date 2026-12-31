@@ -1,7 +1,7 @@
 //! Host-only: chunked Gated Delta Net host launcher (`ssm/gdn_chunk.cu`).
 
 use super::*;
-use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::jit::{kernel, reads};
 use crate::kernels_cuda::ssm_walk::{GdnDevice, GdnShape, GdnWalk, SCAN_BV, scan_smem_at};
 
 const GDN_CHUNK: &str = "ssm/gdn_chunk.cu";
@@ -432,24 +432,6 @@ fn gated_delta_chunked_split(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn gated_delta_chunked_serial(
-    ctx: &Ctx,
-    qkv: RaggedTensor,
-    gates: Tensor,
-    state: &RecurrentPool,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    SERIAL_SCAN.with(|flag| flag.set(true));
-    let out = gated_delta_chunked(ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y);
-    SERIAL_SCAN.with(|flag| flag.set(false));
-    out
-}
-
 thread_local! {
     static SERIAL_SCAN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -541,7 +523,7 @@ fn gated_delta_chunked_inner(
 
     const SCAN_WARPS: u32 = 4;
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     // A short fire (a verify, a fold) scans its rows in order instead.
     let device = GdnDevice {
         wide: qkv.data.dtype == Dtype::F32,

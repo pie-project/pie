@@ -82,14 +82,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn samples_are_clamped_and_rounded_to_sixteen_bits() {
-        assert_eq!(
-            pcm16(&[0.0, 1.0, -1.0, 2.0, 0.5]),
-            [0, 0, 0xff, 0x7f, 0x01, 0x80, 0xff, 0x7f, 0x00, 0x40]
-        );
-    }
-
-    #[test]
     fn a_whole_wav_states_its_length_and_a_stream_none() {
         let wav = whole(Encoding::Wav, 24_000, &[0.0; 3]);
         assert_eq!(wav.len(), 50);

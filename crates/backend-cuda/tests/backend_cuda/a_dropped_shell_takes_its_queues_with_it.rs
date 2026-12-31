@@ -7,75 +7,26 @@
 //! with them. A reloading server keeps the device memory its first load
 //! found.
 
+use crate::common::Weights;
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::micro::{self, CONTEXT};
 use backend_cuda::kernels_cuda::hip::kfd;
-use backend_cuda::{Boot, Graphs, Shell};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
-use poem_compiler::Budget;
+use backend_cuda::{Graphs, Shell};
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
 const LANES: u32 = 4;
 const CYCLES: usize = 4;
 
-/// One attention layer.
-struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-fn load(trace: poem::Trace, path: &Path) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((Graphs::On, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(
-            trace,
-            &contract,
-            path,
-            Budget::new(LANES, 64),
-            256,
-            2 * LANES + 1,
-        )
-    })
-    .expect("the shell loads")
+fn load(trace: &poem::Trace, path: &Path) -> Shell {
+    let slots = 2 * LANES + 1;
+    micro::load(
+        trace,
+        path,
+        (LANES, 64),
+        CONTEXT,
+        slots,
+        micro::pinned(Graphs::On),
+    )
 }
 
 /// (KFD's listed queues, HIP's rule's queues, the bytes the free figure
@@ -103,11 +54,11 @@ fn a_dropped_shell_takes_its_queues_with_it() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = trace_hybrid("queues-micro", &Micro, Platform::Cuda);
+    let trace = micro::trace("queues-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 2207).write(dir.path());
     // Two shells at once: the most streams that copy at once.
-    let (one, two) = (load(trace.clone(), &path), load(trace.clone(), &path));
+    let (one, two) = (load(&trace, &path), load(&trace, &path));
     at_least_listed("two shells live", queues());
     drop((one, two));
     let first = queues();
@@ -118,7 +69,7 @@ fn a_dropped_shell_takes_its_queues_with_it() {
     // area) past the two-shell drop's. Bounded here, at one; every reload
     // after it must leave exactly what this one left.
     let warm = {
-        drop(load(trace.clone(), &path));
+        drop(load(&trace, &path));
         queues()
     };
     eprintln!("after the two-shell drop {first:?}, after one warm reload {warm:?}");
@@ -141,7 +92,7 @@ fn a_dropped_shell_takes_its_queues_with_it() {
         first.2
     );
     for cycle in 0..CYCLES {
-        let shell = load(trace.clone(), &path);
+        let shell = load(&trace, &path);
         at_least_listed(&format!("reload {cycle} live"), queues());
         drop(shell);
         let now = queues();

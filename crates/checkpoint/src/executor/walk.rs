@@ -30,7 +30,7 @@ use crate::plan::{
     CONVERT_TILE_MAP_MASK, DestExtent, Extent, GatherSpec, LoadPlan, SourceExtent, StorageInstr,
     TileMapKind, TransformSpec,
 };
-use crate::types::{BufferId, DType, Encoding, QuantScheme, RepackLayout, TILED_BAND, TILED_STEP};
+use crate::types::{BufferId, DType, Encoding, QuantScheme, RepackLayout};
 
 #[derive(Debug, Clone)]
 enum BufferLoc {
@@ -1871,58 +1871,7 @@ impl Walk<'_, '_> {
                              and the fragment map has no column padding"
                         )));
                     }
-                    let row_bytes = cols / 2;
-                    if bytes.len() < rows * row_bytes {
-                        return Err(invalid(format!(
-                            "TiledAffineU4Weight Repack reads {rows} rows of {row_bytes} bytes \
-                             from a {}-byte operand",
-                            bytes.len()
-                        )));
-                    }
-                    let band = TILED_BAND as usize;
-                    if target_rows == rows.div_ceil(band) * band
-                        && cols.is_multiple_of(TILED_STEP as usize)
-                    {
-                        return crate::recipe::pack_u4g64_tiled(bytes, rows, cols);
-                    }
-                    let quad = (TILED_STEP / TILED_BAND) as usize;
-                    let bands = target_rows / band;
-                    let k_tiles = cols / band;
-                    let quads = k_tiles / quad;
-                    let mut out = vec![0u8; target_rows * row_bytes];
-                    let mut at = 0usize;
-                    for b in 0..bands {
-                        for kq in 0..quads {
-                            for lane in 0..32usize {
-                                for word in 0..quad {
-                                    let kt = kq * quad + word;
-                                    let col_of = lane / 4;
-                                    let k_base = kt * band + 2 * (lane % 4);
-                                    let mut res = 0u32;
-                                    for s in 0..4usize {
-                                        let col = b * band + col_of + usize::from(s >= 2) * 8;
-                                        let k_off = usize::from(s % 2 == 1) * 8;
-                                        for h in 0..2usize {
-                                            if col >= rows {
-                                                continue;
-                                            }
-                                            let kk = k_base + k_off + h;
-                                            let byte = bytes[col * row_bytes + kk / 2];
-                                            let code = if kk.is_multiple_of(2) {
-                                                u32::from(byte & 0xF)
-                                            } else {
-                                                u32::from(byte >> 4)
-                                            };
-                                            res |= code << (4 * (s + 4 * h));
-                                        }
-                                    }
-                                    out[at * 4..at * 4 + 4].copy_from_slice(&res.to_le_bytes());
-                                    at += 1;
-                                }
-                            }
-                        }
-                    }
-                    Ok(out)
+                    crate::recipe::pack_u4g64_tiled(bytes, rows, cols)
                 }
                 RepackLayout::TiledAffineFactor => {
                     if target_cols != cols {
@@ -1983,10 +1932,6 @@ impl Walk<'_, '_> {
                     let width = bytes.len() / count;
                     Ok(crate::recipe::transpose_elems(bytes, rows, cols, width))
                 }
-                other => Err(invalid(format!(
-                    "host storage executor does not implement the {other:?} Repack layout; it \
-                     is the mxfp4 MoE device path's, and no plan in this tree lowers one here"
-                ))),
             }
         };
 

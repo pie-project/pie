@@ -358,9 +358,6 @@ pub struct Pools {
     row_caches: Vec<RowCache>,
     /// The routed experts' caches, a shape each ([`Pools::seat_experts`]).
     expert_caches: Vec<ExpertCache>,
-    /// Where the caches' read counters are snapshotted for
-    /// [`Pools::weight_uses`].
-    use_record: Option<UseRecord>,
     /// Each window a windowed kv row is declared with, and the list its
     /// pages are slots of.
     windows_of: Vec<(u32, u8)>,
@@ -478,7 +475,6 @@ pub struct Pools {
     /// ([`Pools::keep_contiguous`]).
     contiguous: bool,
     airborne: Option<Airborne>,
-    host: Option<HostKv>,
     disk: Option<DiskTier>,
     /// Where the next host<->disk move is told how it ended
     /// ([`Pools::defer_disk_tell`]); taken by the move.
@@ -490,26 +486,12 @@ pub struct Pools {
     /// Every declared page and slot is backed ([`Pools::back_whole`]), and
     /// never trimmed since.
     whole: bool,
-    /// The moves to or from the host tier still on the swap stream, and
-    /// the read-outs on the tap stream, each with the device pages and the
-    /// host slots it holds.
+    /// The moves to or from the host tier still on the swap stream, each
+    /// with the device pages it holds.
     swaps: Vec<Swap>,
 }
 
 impl Pools {
-    /// Returns `(committed_bytes, backed_bytes, high_water_bytes, activation_bytes, live_ssm_records)`
-    /// directly from the unified slab pool and physical VMM allocator (M3).
-    #[must_use]
-    pub fn slab_telemetry(&self) -> (u64, u64, u64, u64, usize) {
-        (
-            self.chunks.committed_bytes(),
-            self.chunks.backed_bytes(),
-            self.chunks.high_water_bytes(),
-            self.chunks.activation_bytes(),
-            self.records.len(),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         device: i32,
@@ -747,7 +729,6 @@ impl Pools {
             stay: false,
             row_caches: Vec::new(),
             expert_caches: Vec::new(),
-            use_record: None,
             windows_of,
             weights_held: false,
             walk_streamed: false,
@@ -787,7 +768,6 @@ impl Pools {
             whole_fit: false,
             contiguous: false,
             airborne: None,
-            host: None,
             disk: None,
             disk_told: DiskTell::default(),
             tier: None,
@@ -2289,7 +2269,7 @@ impl Pools {
     /// no later fire need retire first), and each cached atom's table entry
     /// where its chunk moved. It fails only where the device does.
     pub fn restage_after_move(&mut self, stream: *mut core::ffi::c_void) -> Result<()> {
-        self.hold_until(stream, Vec::new(), Vec::new())?;
+        self.hold_until(stream)?;
         self.stage_row_tables(stream)?;
         self.stage_expert_tables(stream)
     }

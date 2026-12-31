@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use comm::{
     CommAuth, CommChannelConfig, CommGroupKind, CommTopology, CommTransportKind, LinkEndpoint,
     PeerEndpoint,
@@ -823,15 +823,6 @@ fn default_bind_ip(shard_ep: &str, links: &[LinkEntry]) -> String {
     } else {
         "0.0.0.0".to_string()
     }
-}
-
-/// Probes an ephemeral free TCP port on `bind_ip` (used when building direct P2P
-/// channels without explicit `data_port` entries in single-host or LAN runs).
-pub fn reserve_ephemeral_port(bind_ip: &str) -> Result<u16> {
-    let addr = format!("{bind_ip}:0");
-    let l = std::net::TcpListener::bind(&addr)
-        .with_context(|| format!("probe free P2P data port on {addr}"))?;
-    Ok(l.local_addr()?.port())
 }
 
 #[cfg(test)]

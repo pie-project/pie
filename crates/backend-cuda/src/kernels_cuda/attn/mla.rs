@@ -8,19 +8,10 @@ use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
 };
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
-use prep::split_kv_a_norm;
-
 pub(crate) mod decode;
-pub mod expand;
 pub mod prep;
 #[cfg(feature = "cuda")]
 mod sparse;
-
-const BLOCK: u32 = 256;
-
-pub(crate) const fn rms(rows: u32) -> Launch {
-    Launch::per_row(rows, BLOCK).smem((BLOCK / 32) * 4)
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layer {
@@ -98,54 +89,6 @@ pub(crate) fn lse_plane(
         return Err(refuse(op, "the log-sum-exp plane is null"));
     }
     Ok(lse.ptr)
-}
-
-pub fn latents(
-    ctx: &Ctx,
-    kv_a: Tensor,
-    weight: Tensor,
-    eps: f32,
-    kv_lora_rank: u32,
-    kv_c: &mut Tensor,
-    k_pe: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "attn.mla_latents";
-    debug_assert_eq!(
-        kv_c.width, kv_lora_rank,
-        "the latent output is the stated rank wide"
-    );
-    split_kv_a_norm(ctx, OP, kv_a, weight, eps, kv_c, k_pe)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn latents_rope(
-    ctx: &Ctx,
-    kv_a: Tensor,
-    positions: Tensor,
-    weight: Tensor,
-    eps: f32,
-    kv_lora_rank: u32,
-    rope_dim: u32,
-    theta: f32,
-    kv_c: &mut Tensor,
-    k_pe: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "attn.mla_latents_rope";
-    dtype_dispatch!(OP, kv_a.dtype, { Bf16 => () });
-    debug_assert_eq!(
-        kv_c.width, kv_lora_rank,
-        "the latent output is the stated rank wide"
-    );
-    split_kv_a_norm(ctx, OP, kv_a, weight, eps, kv_c, k_pe)?;
-    crate::kernels_cuda::elemwise::rope::partial_q(
-        ctx,
-        k_pe,
-        positions,
-        rope_dim,
-        rope_dim,
-        theta,
-        rope_dim / 2,
-    )
 }
 
 /// `y[t, h] = x[t, h] · W_h` for the f32 rows no batched GEMM multiplies

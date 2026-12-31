@@ -144,14 +144,6 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                         .zip(transform.to)
                         .is_some_and(|(from, to)| from.split_to(to).is_some()))
                 || (*kind == TileMapKind::Repack
-                    && program.target.native_mxfp4_moe
-                    && transform.repack.is_some_and(|repack| {
-                        matches!(
-                            repack.layout,
-                            RepackLayout::MarlinMxfp4Weight | RepackLayout::MarlinMxfp4Scale
-                        )
-                    }))
-                || (*kind == TileMapKind::Repack
                     && transform.repack.is_some_and(|repack| {
                         matches!(
                             repack.layout,

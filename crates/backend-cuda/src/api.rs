@@ -15,7 +15,7 @@ use engine::program::{
     BindExtents, BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
 };
 use engine::transfer::{DeviceReach, KvCopy, MemoryDomain};
-use engine::{Channels, Completion, Engine, Peers, Pool, Programs, Taps, Tiers, WeightCache};
+use engine::{Channels, Completion, Engine, Peers, Pool, Programs, Tiers, WeightCache};
 use eta_ir::registry::{GeometryClass, Port, PortMask};
 use poem_compiler::{Budget, PATCH_LATTICE_FLOOR, PatchLadder};
 use poem_ir::Trace;
@@ -76,7 +76,6 @@ pub struct Cuda {
     /// until the last of those instances closes ([`Channels::close`]).
     closing: std::collections::BTreeSet<ChannelId>,
     sink: Option<engine::CompletionSink>,
-    tap_sink: Option<engine::TapSink>,
     /// Where a tier copy still landing on the swap stream is told landed.
     landed: Option<engine::LandingSink>,
     pending: Option<(FrameId, Vec<PendingStep>)>,
@@ -125,7 +124,6 @@ impl Cuda {
             attached: BTreeMap::new(),
             closing: std::collections::BTreeSet::new(),
             sink: None,
-            tap_sink: None,
             landed: None,
             pending: None,
             adapters: BTreeMap::new(),
@@ -211,25 +209,6 @@ impl Cuda {
 
     pub fn endpoint(&self, id: ChannelId) -> Option<Arc<crate::program::Endpoint>> {
         self.channels.get(&id).cloned()
-    }
-
-    pub fn adopt_channel(
-        &mut self,
-        id: ChannelId,
-        endpoint: Arc<crate::program::Endpoint>,
-    ) -> EngineResult<RegisteredChannel> {
-        if self.channels.contains_key(&id) {
-            return Err(Error::Program(format!(
-                "channel {id} is already registered on this engine"
-            )));
-        }
-        self.channels.insert(id, endpoint);
-        Ok(RegisteredChannel {
-            id,
-            reader_wait_id: 0,
-            writer_wait_id: 0,
-            mirror: None,
-        })
     }
 
     fn instance(&mut self, id: InstanceId) -> EngineResult<&mut ProgramSession> {
@@ -613,7 +592,7 @@ fn adapter_of(
         return Ok(Some(HeldAdapter::Slotted(id)));
     }
     let seats = shell.bank_seats();
-    let site = sink.site().map_err(fault)?;
+    let site = sink.site().map_err(|why| fault(why.into()))?;
     let mut built: Vec<(String, Vec<u8>)> = Vec::new();
     for (role, channel) in &sink.planes {
         let wire = seeds
@@ -631,7 +610,7 @@ fn adapter_of(
                 ))
             })?;
         let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
-        built.extend(planes.map_err(fault)?);
+        built.extend(planes.map_err(|why| fault(why.into()))?);
     }
     poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
         built.iter().any(|(filled, _)| filled == bank)
@@ -957,11 +936,6 @@ impl Engine for Cuda {
             steps: steps.clone(),
         })
         .map_err(fault)?;
-        // Another worker reads the kv pages in place: the pool's chunks lie
-        // in one run from its base.
-        if residency.kv_export {
-            staged.shell.keep_contiguous();
-        }
         // Install host-bridged comm BEFORE `finish()` so arming admits host-comm
         // collective regions as `Admit::Island` inside captured CUDA graphs.
         if let Some(hc) = &self.host_comm {
@@ -1014,11 +988,6 @@ impl Engine for Cuda {
                 )
                 .map_err(fault)?;
         }
-        let kv_handle = if residency.kv_export {
-            Some(shell.export_kv(self.boot.world).map_err(fault)?)
-        } else {
-            None
-        };
         let disk_pages = shell
             .seat_disk_kv(
                 residency.disk_kv_budget,
@@ -1109,7 +1078,6 @@ impl Engine for Cuda {
                 .with(Port::Fold)
                 .with(Port::Parents),
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle,
             media_encode: false,
             rs_verbs: true,
             windowed_state,
@@ -1179,9 +1147,6 @@ impl Engine for Cuda {
             caps.limits.max_readouts,
         );
         self.replay = crate::replay::Replay::of(&shell);
-        if let Some(sink) = &self.tap_sink {
-            shell.on_tapped(sink.clone());
-        }
         // A reload's old watch stops before its shell goes.
         self.health = None;
         self.vocab = engine::ports::token_rows(shell.trace());
@@ -1252,6 +1217,10 @@ impl Engine for Cuda {
         Ok(())
     }
 
+    fn await_device(&mut self) -> EngineResult<()> {
+        (self.shell.as_ref()).map_or(Ok(()), |shell| shell.synchronize().map_err(fault))
+    }
+
     fn completion(&mut self) -> Option<&mut dyn Completion> {
         Some(self)
     }
@@ -1285,10 +1254,6 @@ impl Engine for Cuda {
     }
 
     fn peers(&mut self) -> Option<&mut dyn Peers> {
-        Some(self)
-    }
-
-    fn taps(&mut self) -> Option<&mut dyn Taps> {
         Some(self)
     }
 }
@@ -1360,56 +1325,6 @@ impl Programs for Cuda {
                     why => fault(why),
                 }),
             None => Ok(engine::GuestState::default()),
-        }
-    }
-
-    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
-        match rebind {
-            engine::program::Rebind::Instance {
-                id,
-                instance,
-                rings,
-                scratch,
-                pair,
-                pair_generation,
-                adapter,
-            } => {
-                let shell = self.loaded_mut()?;
-                if !adapter.is_empty() {
-                    shell.rebind_adapter(id, &adapter).map_err(fault)?;
-                }
-                shell
-                    .rebind_program(
-                        id,
-                        crate::program::Slots {
-                            instance_chunks: None,
-                            instance,
-                            rings,
-                            scratch,
-                            pair,
-                            pair_generation,
-                        },
-                    )
-                    .map_err(fault)
-            }
-            engine::program::Rebind::Parked { id, kept } => {
-                self.loaded_mut()?.park_program(id, kept).map_err(fault)
-            }
-            engine::program::Rebind::Channel { id, slots } => {
-                let old = self.channels.get(&id).cloned().ok_or_else(|| {
-                    Error::Program(format!("channel {id} is not registered on this engine"))
-                })?;
-                let shell = self.loaded_mut()?;
-                let at = shell
-                    .guest_span(
-                        engine::chunk::SlotRole::Channel,
-                        &slots,
-                        crate::program::Endpoint::cell_span(old.wire_bytes(), old.cap1() - 1),
-                    )
-                    .map_err(fault)?;
-                old.rebind(at, slots);
-                Ok(())
-            }
         }
     }
 
@@ -1532,11 +1447,10 @@ impl Programs for Cuda {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         let held = self.adapters.remove(&id);
         let shell = self.loaded_mut()?;
         if let Some(held) = held {
@@ -1545,8 +1459,6 @@ impl Programs for Cuda {
                 HeldAdapter::Owned(binding) => shell.release_adapter(binding),
             }
         }
-        // CUDA lays its guests' tables in their pairs' state, which the
-        // runtime holds: it keeps none standing.
         shell.close_program_instance(id).map_err(fault)?;
         // A closed channel this was the last instance on is released now.
         let mut released_channels = Vec::new();
@@ -1564,7 +1476,7 @@ impl Programs for Cuda {
                 shell.release_channel_landings(channel);
             }
         }
-        Ok(0)
+        Ok(())
     }
 
     fn beam_list(&mut self, instance: InstanceId, beam: u32) -> EngineResult<Vec<u32>> {
@@ -1734,10 +1646,6 @@ impl WeightCache for Cuda {
         self.loaded_mut()?
             .weight_residency(residency)
             .map_err(fault)
-    }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        self.loaded_mut()?.weight_uses().map_err(fault)
     }
 
     fn reload(&mut self, reload: &engine::Reload) -> EngineResult<engine::Reloaded> {
@@ -1932,20 +1840,6 @@ impl Tiers for Cuda {
             .map_err(fault)
     }
 
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        self.loaded_mut()?.read_tier_slots(slots).map_err(fault)
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        self.loaded_mut()?
-            .write_tier_slots(slots, bytes)
-            .map_err(fault)
-    }
-
     fn read_slots(
         &mut self,
         slots: &[(engine::chunk::ShapeId, u32)],
@@ -2016,24 +1910,6 @@ impl Cuda {
 }
 
 impl Peers for Cuda {
-    fn export(&self) -> Option<engine::KvHandle> {
-        self.caps.as_ref()?.kv_handle.clone()
-    }
-
-    fn layout(&self) -> Option<state::PageLayout> {
-        self.shell.as_ref()?.host_kv_layout(1)
-    }
-
-    fn read(&mut self, slots: &[u32]) -> EngineResult<Vec<u8>> {
-        self.loaded_mut()?.read_host_kv(slots).map_err(fault)
-    }
-
-    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> EngineResult<()> {
-        self.loaded_mut()?
-            .write_host_kv(slots, bytes)
-            .map_err(fault)
-    }
-
     fn read_device_kv_bytes(&mut self, pages: &[u32]) -> EngineResult<Vec<u8>> {
         let shell = self.loaded_mut()?;
         shell.take_refs();
@@ -2044,21 +1920,6 @@ impl Peers for Cuda {
         let shell = self.loaded_mut()?;
         shell.take_refs();
         shell.write_device_kv_bytes(pages, bytes).map_err(fault)
-    }
-}
-
-impl Taps for Cuda {
-    /// One rank's planes hold a band of each layer's heads, so a
-    /// tensor-parallel rank taps nothing.
-    fn groups(&self) -> Option<engine::TapGroups> {
-        self.shell.as_ref()?.tap_groups()
-    }
-
-    fn subscribe(&mut self, sink: engine::TapSink) {
-        if let Some(shell) = self.shell.as_mut() {
-            shell.on_tapped(sink.clone());
-        }
-        self.tap_sink = Some(sink);
     }
 }
 
@@ -2477,7 +2338,6 @@ impl Cuda {
                     group: lane.group,
                     inputs: &lane.inputs,
                     reports: lane.reports,
-                    tap: lane.tap.as_ref(),
                 })
             })
             .collect::<EngineResult<Vec<_>>>()?;

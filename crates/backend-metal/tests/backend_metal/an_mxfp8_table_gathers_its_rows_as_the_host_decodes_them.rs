@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! An MXFP8 table's rows side by side (DeepSeek-V4.1's Engram tables, kept
 //! as released): e4m3 codes, an e8m0 exponent a 1x32 block, decoded on the
 //! gather. Every e4m3 byte, under exponents across the range, lands the bf16
@@ -15,11 +13,9 @@ use poem_ir::Dtype;
 
 #[test]
 fn an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let ctx = Context::bind().expect("a device");
     // 8 rows of 256: rows 0 and 1 hold every byte once, the rest a scramble.
     let (rows, width) = (8u32, 256u32);

@@ -171,10 +171,10 @@ fn an_mhc_norm_read_elsewhere_stays_written() {
             let (normed, _) = mhc_mixes(p);
             elemwise::silu(&normed);
         }),
-        &["fused.hc_norm_project"],
+        &["fused.hc_prenorm_project"],
     );
     assert!(
-        !ops(&fused).iter().any(|s| s == "fused.hc_norm_project"),
+        !ops(&fused).iter().any(|s| s == "fused.hc_prenorm_project"),
         "normed read elsewhere must not fuse: {:?}",
         ops(&fused)
     );

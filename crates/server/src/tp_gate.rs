@@ -37,56 +37,6 @@ pub struct TpLogitsBounds {
     pub baseline: Option<RelRmseStats>,
 }
 
-/// Relative RMS error `||a - b||_2 / ||a||_2` between two logit vectors.
-#[must_use]
-pub fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len(), "logits vocab length mismatch");
-    let (mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let d = f64::from(x) - f64::from(y);
-        diff_sq += d * d;
-        ref_sq += f64::from(x) * f64::from(x);
-    }
-    if ref_sq == 0.0 {
-        diff_sq.sqrt()
-    } else {
-        (diff_sq / ref_sq).sqrt()
-    }
-}
-
-/// Argmax token index of a logit vector.
-#[must_use]
-pub fn argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map_or(0, |(i, _)| u32::try_from(i).unwrap_or(u32::MAX))
-}
-
-/// Computes `(mean, max)` per-step relative RMSE between two equal-length sequences
-/// of full-vocabulary logit vectors.
-#[must_use]
-pub fn rel_rmse_stats(reference: &[Vec<f32>], candidate: &[Vec<f32>]) -> RelRmseStats {
-    assert_eq!(
-        reference.len(),
-        candidate.len(),
-        "teacher-forced step count mismatch"
-    );
-    assert!(!reference.is_empty(), "teacher-forced step list is empty");
-    let mut sum = 0.0f64;
-    let mut max = 0.0f64;
-    for (r, c) in reference.iter().zip(candidate.iter()) {
-        let e = rel_rmse(r, c);
-        sum += e;
-        max = max.max(e);
-    }
-    RelRmseStats {
-        mean: sum / reference.len() as f64,
-        max,
-    }
-}
-
 /// Computes calibrated TP logits bounds: `max(1.5 * baseline, fixed_floor)`.
 #[must_use]
 pub fn calibrated_tp_bounds(baseline: Option<RelRmseStats>) -> TpLogitsBounds {
@@ -151,24 +101,6 @@ pub fn assert_tp_metrics_within_bounds(
         bounds.baseline
     );
     bounds
-}
-
-/// Asserts that full-vocabulary teacher-forced logits stay within the calibrated TP
-/// bounds (`max(1.5 * baseline, fixed_floor)`).
-pub fn assert_tp_logits_within_bounds(
-    label: &str,
-    reference: &[Vec<f32>],
-    candidate: &[Vec<f32>],
-    min_argmax: usize,
-    baseline: Option<RelRmseStats>,
-) -> TpLogitsBounds {
-    let tp = rel_rmse_stats(reference, candidate);
-    let matches = reference
-        .iter()
-        .zip(candidate.iter())
-        .filter(|(r, c)| argmax(r) == argmax(c))
-        .count();
-    assert_tp_metrics_within_bounds(label, tp, matches, reference.len(), min_argmax, baseline)
 }
 
 pub use profile::id_of as profile_id_of;

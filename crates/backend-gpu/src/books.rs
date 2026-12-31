@@ -84,7 +84,6 @@ pub mod owners {
     /// (the tab): one of the named exceptions to the one pool.
     pub const GUEST_MIRRORS: Owner =
         Owner::fire("guest status / step records mirrors (one-segment form)");
-    pub const COLLECTIVE: Owner = Owner::fire("collective");
     pub const TUNING: Owner = Owner::fire("tuning");
 }
 

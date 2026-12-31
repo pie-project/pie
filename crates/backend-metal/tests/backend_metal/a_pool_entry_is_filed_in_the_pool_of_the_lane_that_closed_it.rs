@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A pool's entry is filed in the pool of the lane whose row closed it, and
 //! in no other: `attn.pool_boundary` names each row's request by its lane in
 //! the fire, wherever its arm's window starts, and every reader reads that
@@ -289,11 +287,9 @@ fn serve(ratio: u32, fixture: &Fixture) {
 
 #[test]
 fn a_pool_entry_is_filed_in_the_pool_of_the_lane_that_closed_it() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     for ratio in [2, 1] {
         let name = format!("pool-entry-filed-{ratio}");
         let trace = trace_hybrid(&name, &Micro(ratio), Platform::Metal);

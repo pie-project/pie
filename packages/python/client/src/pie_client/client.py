@@ -76,6 +76,15 @@ class ReceivedFile(bytes):
 _SCRIPT_EXTENSIONS = {".py": "py", ".js": "js", ".mjs": "js"}
 
 
+@dataclass
+class Served:
+    """A driver's HTTP response, whole."""
+
+    status: int
+    headers: list[tuple[str, str]]
+    body: bytes = b""
+
+
 def program_file(path: str | Path) -> str:
     path = Path(path)
     suffix = path.suffix.lower()
@@ -315,6 +324,7 @@ class PieClient:
         self.pending_requests = {}
         self.process_event_queues = {}
         self.pending_downloads = {}  # For reassembling file chunks
+        self.serving = {}  # Each response still coming, by its request's corr_id
 
         # Frames for a process before this client listens to it (a launch's
         # process can send before the launch's answer lands), by its id.
@@ -419,6 +429,22 @@ class PieClient:
 
         elif msg_type == "file":
             await self._handle_file_chunk(message)
+
+        elif msg_type == "serve_head":
+            self.serving[message["corr_id"]] = Served(
+                message["status"], [tuple(header) for header in message["headers"]]
+            )
+
+        elif msg_type == "serve_chunk":
+            self.serving[message["corr_id"]].body += message["data"]
+
+        elif msg_type in ("serve_end", "serve_abort"):
+            served = self.serving.pop(message["corr_id"], None)
+            future = self.pending_requests.pop(message["corr_id"], None)
+            if future is not None and msg_type == "serve_end":
+                future.set_result((True, served))
+            elif future is not None:
+                future.set_result((False, message["reason"]))
 
     async def _handle_file_chunk(self, message: dict):
         """Processes a chunk of a file sent from the server."""
@@ -726,6 +752,40 @@ class PieClient:
     def pcm(self) -> Pcm:
         """A name for a process to give sound to."""
         return Pcm(self, self._next_handle(), exists=False)
+
+    async def serve(
+        self,
+        path: str,
+        body: "bytes | str | dict" = b"",
+        *,
+        method: str = "POST",
+        headers: dict[str, str] | None = None,
+    ) -> Served:
+        """Sends an HTTP request to the driver its path's route mounts
+        (`[routes]`), as the gateway relays one, and answers the whole response.
+
+        :param path: e.g. `/v1/chat/completions`, its query with it.
+        :param body: Bytes, a string, or a dict sent as JSON.
+        :raises Exception: If no route takes it, or its driver ends before its response.
+        """
+        if isinstance(body, dict):
+            body = json.dumps(body)
+        path, _, query = path.partition("?")
+        ok, result = await self._send_msg_and_wait(
+            {
+                "type": "serve",
+                "method": method,
+                "path": path,
+                "query": query,
+                "headers": list((headers or {}).items()),
+                "body": {"inline": body.encode() if isinstance(body, str) else body},
+                "props": {},
+                "session": None,
+            }
+        )
+        if not ok or not isinstance(result, Served):
+            raise Exception(f"`{path}` was not served: {result}")
+        return result
 
     async def launch_process(
         self,

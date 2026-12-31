@@ -3,10 +3,10 @@
 //! was to the byte, and the step after answers both as lanes that only ever
 //! fired what was folded.
 
-use super::a_gated_delta_answers_the_host_reference::{bf16_bytes, fire, halves};
-use super::a_gated_delta_product_answers_the_host_reference::{
-    Lcg, f32_bytes, i32_tensor, read_f32, tensor, upload,
-};
+use super::a_gated_delta_answers_the_host_reference::{fire, halves};
+use super::a_gated_delta_product_answers_the_host_reference::i32_tensor;
+use crate::common::card::{read_f32, tensor, upload};
+use crate::common::{Lcg, bf16_bytes, f32_bytes};
 use backend_cuda::device::Buffer;
 use backend_cuda::device::ctx::Context;
 use backend_cuda::kernels_cuda::ssm;
@@ -20,7 +20,7 @@ const HEADS: usize = 2;
 fn steps(device: &Context, rng: &mut Lcg, width: usize) {
     let (plane, cells) = (HEADS * width, HEADS * width * width);
     let stated = |n: usize| u32::try_from(n).unwrap();
-    let half: Vec<f32> = (0..2 * cells).map(|_| 0.1 * rng.next()).collect();
+    let half: Vec<f32> = (0..2 * cells).map(|_| 0.1 * rng.wide()).collect();
     let state = upload(&f32_bytes(&[half.clone(), half.clone()].concat()));
     let dt_bias = upload(&f32_bytes(&halves(rng, plane)));
     let a_log = upload(&f32_bytes(&halves(rng, HEADS)));

@@ -102,7 +102,6 @@ fn a_pre_sharded_fp8_weight_reads_each_chunk_under_its_own_factors() {
                 bf16,
             ),
         ],
-        groups: Vec::new(),
         // The release states its codes scaled by their block factors.
         factors: [("qkv.weight", "qkv.weight_scale_inv")]
             .map(|(codes, factors)| (codes.to_string(), factors.to_string()))

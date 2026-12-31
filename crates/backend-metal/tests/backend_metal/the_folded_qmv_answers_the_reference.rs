@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Pins the affine `qmv_rows` kernel to an absolute, hand-built reference.
 //!
 //! Checking the folded kernel against the *one-row* kernel alone would be a
@@ -77,11 +75,10 @@ fn rungs(packs: i32, bits: i32) -> &'static [i32] {
 
 #[test]
 fn the_folded_qmv_answers_the_reference() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
 

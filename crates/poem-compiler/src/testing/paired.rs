@@ -1879,21 +1879,6 @@ impl Case {
     }
 }
 
-/// The parts, by their case, of which some class computes nothing by itself
-/// where they are fired alone ([`Laid::Alone`]): made over the whole fire, no
-/// row of theirs lies behind another class's.
-#[must_use]
-pub fn hollow(platform: Platform) -> Vec<(&'static str, usize)> {
-    (CASES.iter())
-        .flat_map(|case| {
-            let parts = case.trace(platform, Laid::Apart).1.len();
-            (0..parts).map(move |part| (case, part))
-        })
-        .filter(|(case, part)| (case.own(platform, *part).iter()).any(BTreeSet::is_empty))
-        .map(|(case, part)| (case.name, part))
-        .collect()
-}
-
 /// The ops of the IR that no case records on `platform` and [`UNPAIRED`]
 /// gives no reason for.
 #[must_use]

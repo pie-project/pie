@@ -52,23 +52,6 @@ impl Conv3d {
     pub const fn taps(&self) -> u32 {
         self.k[0] * self.k[1] * self.k[2]
     }
-
-    #[must_use]
-    pub fn out_extent(&self, [t, h, w]: [u32; 3]) -> Option<[u32; 3]> {
-        let axis = |n: u32, k: u32, s: u32, front: u32, back: u32| {
-            (n + front + back)
-                .checked_sub(k)
-                .map(|span| span / s.max(1) + 1)
-        };
-        let back_t = if self.causal_t { 0 } else { self.pad_back[0] };
-        // The taps spread `dilation` apart span `(k - 1) · dilation + 1`.
-        let spread = |a: usize| (self.k[a] - 1) * self.dilation[a] + 1;
-        Some([
-            axis(t, spread(0), self.stride[0], self.pad[0], back_t)?,
-            axis(h, spread(1), self.stride[1], self.pad[1], self.pad_back[1])?,
-            axis(w, spread(2), self.stride[2], self.pad[2], self.pad_back[2])?,
-        ])
-    }
 }
 
 /// The kernel a convolution runs on: `Auto` takes the matrix core where the

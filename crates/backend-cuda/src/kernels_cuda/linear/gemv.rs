@@ -3,10 +3,8 @@
 
 use crate::kernels_cuda::error::Error;
 
-use crate::kernels_cuda::jit::{ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, refuse};
+use crate::kernels_cuda::jit::{ArgValue, Ctx, Fire, Kernel, Launch, aligned16, refuse};
 use crate::kernels_cuda::linear::skeleton::{Epilogue, In, Paging};
-
-const GEMV: &str = "linear/gemv.cu";
 
 /// The gemv skeleton's kernel for `epi` over `m` rows and `n` columns, and
 /// whether it splits each column's K over a block (`kernel.gemv.splitk_max_n`
@@ -182,34 +180,6 @@ pub(crate) fn rows_resident_blocks(m: i32, n: i32, k: i32) -> Result<u32, Error>
         .resident_blocks(ROWS_THREADS, 0)
 }
 
-/// `out[m][n] = act[m] . weight[n]` for a few rows: the few-rows skeleton with
-/// the plain store filled in. The GEMM tuner's `Rows` tactic.
-#[allow(clippy::too_many_arguments)]
-pub fn gemm_rows_bf16(
-    ctx: &Ctx,
-    weight: u64,
-    act: u64,
-    out: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-    pdl: bool,
-) -> Result<(), Error> {
-    gemm_rows(
-        ctx,
-        Epilogue::store(),
-        weight,
-        act,
-        &[],
-        &[out],
-        None,
-        m,
-        n,
-        k,
-        pdl,
-    )
-}
-
 /// `outs = epi(act . weight^T)` for a few rows (1..=16, a decode's) in one
 /// launch, one dense bank: a block's eight warps stream weight rows, as many
 /// warps a row as keep some 120 blocks busy (each a slice of K, summed in
@@ -262,47 +232,6 @@ pub fn gemm_rows(
             ArgValue::of_slice(&planes),
             epi.body_arg(),
             ArgValue::I32(n),
-            ArgValue::I32(k),
-        ],
-    )
-}
-
-/// `out[m][n] = act[m] . weight[n]` for a product at most eight columns wide,
-/// a block a row: the tactic `kernel.gemm.narrow_n` lets the GEMM tuner try.
-#[allow(clippy::too_many_arguments)]
-pub fn gemm_narrow_bf16(
-    ctx: &Ctx,
-    weight: u64,
-    act: u64,
-    out: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-) -> Result<(), Error> {
-    const OP: &str = "linear.gemm_narrow";
-    if m <= 0 || !(1..=8).contains(&n) || k <= 0 || k % 8 != 0 {
-        return Err(refuse(
-            OP,
-            format!("needs 1..=8 columns and k in whole eights, and was handed n={n}, k={k}"),
-        ));
-    }
-    if weight == 0 || act == 0 || out == 0 || !aligned16(weight) || !aligned16(act) {
-        return Err(refuse(
-            OP,
-            "the weight and the activation are 16-byte aligned, and nothing is null",
-        ));
-    }
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            GEMV,
-            &format!("::pie::linear::gemm_narrow_bf16_kernel<{n}>"),
-        ))
-        .apply(Launch::grid([m.unsigned_abs(), 1, 1], [256, 1, 1])),
-        &[
-            ArgValue::Ptr(weight),
-            ArgValue::Ptr(act),
-            ArgValue::Ptr(out),
             ArgValue::I32(k),
         ],
     )

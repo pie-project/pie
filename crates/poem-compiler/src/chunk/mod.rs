@@ -141,12 +141,6 @@ impl FixedRun {
     pub fn piece_bytes(&self, atom: &Atom) -> u64 {
         self.atoms_per_piece * atom.bytes
     }
-
-    /// Whether the row is cut.
-    #[must_use]
-    pub fn is_cut(&self) -> bool {
-        self.pieces > 1
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,28 +455,6 @@ impl WindowedRecipe {
         recipe.slots.get(self.buffer)
     }
 
-    /// Each windowed layer's share of the ring region on one of `tp` ranks:
-    /// its share cut by the parts the ranks cut that layer's own rows into
-    /// (the fewest, where its rows are cut differently), aligned as the
-    /// recipe's rows are.
-    #[must_use]
-    pub fn rank_layer_bytes(&self, recipe: &ChunkRecipe, tp: u32) -> Vec<u64> {
-        let align = recipe.profile.align();
-        self.layers
-            .iter()
-            .zip(&self.region.layer_bytes)
-            .map(|(layer, bytes)| {
-                let cut = layer
-                    .rows
-                    .iter()
-                    .map(|row| recipe.shards.get(row).map_or(1, |shard| parts(shard, tp)))
-                    .min()
-                    .unwrap_or(1);
-                align_up(bytes.div_ceil(cut.max(1)), align)
-            })
-            .collect()
-    }
-
     /// Where layer `at`'s rows run in the window buffer's slot: each of its
     /// cache rows' run.
     #[must_use]
@@ -629,114 +601,6 @@ impl ChunkRecipe {
             .sum()
     }
 
-    /// The recipe as one of `tp` ranks holds it: every row cut between the
-    /// ranks shrinks by its parts, each shape keeps its slots per chunk, so
-    /// every rank holds as many chunks; the chunk is the largest any shape's
-    /// slots then take.
-    #[must_use]
-    pub fn per_rank(&self, tp: u32) -> RankRecipe {
-        let align = self.profile.align();
-        let parts = |row: &RowId| self.shards.get(row).map_or(1, |shard| parts(shard, tp));
-        let mut slots = Vec::with_capacity(self.slots.len());
-        let mut fixed = Vec::new();
-        for shape in &self.slots {
-            let bytes = match shape {
-                SlotLayout::List { tokens, rows, .. } | SlotLayout::RsList { tokens, rows, .. } => {
-                    skew(
-                        rows.iter()
-                            .map(|r| {
-                                align_up(
-                                    u64::from(*tokens) * r.per_token.div_ceil(parts(&r.row)),
-                                    align,
-                                )
-                            })
-                            .sum(),
-                        align,
-                    )
-                }
-                SlotLayout::Fixed { rows, .. } => {
-                    let (used, runs) = self.rank_runs(rows, tp);
-                    // The ring shape's run is not the state record's.
-                    if fixed.is_empty() || rows.iter().any(|r| r.row != RowId::Ring) {
-                        fixed = runs;
-                    }
-                    align_up(used.max(FIXED_SLOT_FLOOR), align)
-                }
-            };
-            slots.push((bytes, shape.per_chunk(self.chunk_bytes)));
-        }
-        let chunk = slots
-            .iter()
-            .map(|(bytes, per)| bytes * per)
-            .max()
-            .unwrap_or(self.chunk_bytes / u64::from(tp.max(1)));
-        RankRecipe {
-            tp,
-            chunk_bytes: align_up(chunk, align),
-            slots,
-            fixed,
-        }
-    }
-
-    /// The fixed `rows` on one of `tp` ranks: each keeps its pieces and
-    /// slots, its pieces shrink by the parts the ranks cut it into (atoms
-    /// where they cut its atom axis, an atom's bytes where they cut another),
-    /// and the offsets close up, a cut row's still common to its slots. The
-    /// most bytes a slot then holds, and the runs.
-    fn rank_runs(&self, rows: &[FixedRun], tp: u32) -> (u64, Vec<RankRun>) {
-        let align = self.profile.align();
-        let mut order: Vec<(usize, &FixedRun)> = rows.iter().enumerate().collect();
-        order.sort_by_key(|(_, r)| (r.offset, r.slots.first().copied()));
-        let mut used: BTreeMap<u32, u64> = BTreeMap::new();
-        let mut runs = vec![None; rows.len()];
-        for (at, run) in order {
-            let atom = self.atoms[&run.row];
-            let shard = self.shards.get(&run.row);
-            let parts = shard.map_or(1, |shard| parts(shard, tp));
-            let on_atoms = parts > 1
-                && match shard {
-                    Some(Split::Cut { axis, .. }) => *axis == atom.axis,
-                    Some(Split::Inferred) => atom.axis == 0,
-                    _ => false,
-                }
-                && run.atoms_per_piece % parts == 0;
-            let (atoms_per_piece, atom_bytes) = if run.row == RowId::Ring {
-                // The ring shrinks layer by layer, each by its own rows'
-                // parts: its atoms keep their count, each its share of the
-                // ring's bytes on the rank.
-                let rank: u64 = self
-                    .windowed
-                    .as_ref()
-                    .map_or(0, |w| w.rank_layer_bytes(self, tp).iter().sum());
-                (run.atoms_per_piece, rank.div_ceil(atom.extent.max(1)))
-            } else if on_atoms {
-                (run.atoms_per_piece / parts, atom.bytes)
-            } else {
-                (run.atoms_per_piece, atom.bytes.div_ceil(parts))
-            };
-            let piece_bytes = atoms_per_piece * atom_bytes;
-            let offset = run
-                .slots
-                .iter()
-                .map(|s| align_up(used.get(s).copied().unwrap_or(0), align))
-                .max()
-                .unwrap_or(0);
-            for s in &run.slots {
-                used.insert(*s, offset + piece_bytes);
-            }
-            runs[at] = Some(RankRun {
-                row: run.row,
-                offset,
-                atoms_per_piece,
-                piece_bytes,
-            });
-        }
-        (
-            used.values().copied().max().unwrap_or(0),
-            runs.into_iter().flatten().collect(),
-        )
-    }
-
     /// The shapes in a line: `L16x1.25M` (list: tokens x slot), `rs4x880K`
     /// (rs list: tokens x slot), `W1024:16x12.5M` (window list: window:
     /// tokens x slot), `F3x16M/47.3M` (fixed: pieces x slot / record).
@@ -770,28 +634,6 @@ impl ChunkRecipe {
             .collect::<Vec<_>>()
             .join(" ")
     }
-}
-
-/// [`ChunkRecipe`] on one of `tp` ranks: each shape's slot bytes and slots a
-/// chunk, as the unsplit recipe's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RankRecipe {
-    pub tp: u32,
-    pub chunk_bytes: u64,
-    pub slots: Vec<(u64, u64)>,
-    /// Each fixed row's run on the rank, in the recipe's row order: the
-    /// unsplit run's pieces and slots, at these offsets and sizes.
-    pub fixed: Vec<RankRun>,
-}
-
-/// A fixed row's run on one rank ([`ChunkRecipe::per_rank`]): its pieces
-/// and slots are the unsplit [`FixedRun`]'s.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RankRun {
-    pub row: RowId,
-    pub offset: u64,
-    pub atoms_per_piece: u64,
-    pub piece_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1927,20 +1769,6 @@ fn weigh(
     let (segment, chunks) = device.segment(chunk);
     waste.segment_tail = (segment - chunks * chunk) * (waste.state + waste.total()) / segment;
     waste
-}
-
-/// The parts `tp` ranks cut a row into.
-fn parts(shard: &Split, tp: u32) -> u64 {
-    let world = u64::from(tp.max(1));
-    match shard {
-        Split::Replicated => 1,
-        Split::Inferred => world,
-        Split::Cut { heads, .. } => heads
-            .iter()
-            .map(|h| Split::parts(Some(*h), world).unwrap_or(1))
-            .min()
-            .unwrap_or(world),
-    }
 }
 
 #[allow(clippy::cast_precision_loss)]

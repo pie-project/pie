@@ -1,35 +1,10 @@
-use crate::common::{
-    grammar_accepts as is_grammar_accept_string_g, matcher_from_ebnf as make_matcher,
-};
+use crate::common::{grammar_accepts, matcher_over};
 use ::grammar::bitmask;
-use ::grammar::grammar::Grammar;
-use ::grammar::json_schema::{JsonSchemaOptions, json_schema_to_grammar};
-
-const JSON_GRAMMAR: &str = r#"
-root ::= value
-value ::= object | array | string | number | "true" | "false" | "null"
-object ::= "{" ws (pair ("," ws pair)*)? ws "}"
-pair ::= ws string ws ":" ws value
-array ::= "[" ws (value ("," ws value)*)? ws "]"
-string ::= "\"" char* "\""
-char ::= [^"\\] | "\\" escape
-escape ::= "\"" | "\\" | "/" | "b" | "f" | "n" | "r" | "t" | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]
-number ::= integer fraction? exponent?
-integer ::= "-"? ("0" | [1-9] [0-9]*)
-fraction ::= "." [0-9]+
-exponent ::= [eE] [+-]? [0-9]+
-ws ::= [ \t\n\r]*
-"#;
+use ::grammar::json_schema::{JsonSchemaOptions, builtin_json_grammar, json_schema_to_grammar};
 
 #[test]
-fn real_world_every_case() {
-    test_json_negative_cases();
-    test_bitmask_mid_json_object();
-    test_json_schema_optional_fields();
-}
-
-fn test_json_negative_cases() {
-    let g = Grammar::from_ebnf(JSON_GRAMMAR, "root").unwrap();
+fn json_negative_cases() {
+    let g = builtin_json_grammar().unwrap();
 
     let cases = [
         (r#"{"key": "val"#, "truncated object"),
@@ -51,7 +26,7 @@ fn test_json_negative_cases() {
 
     for (input, desc) in &cases {
         assert!(
-            !is_grammar_accept_string_g(&g, input),
+            !grammar_accepts(&g, input),
             "should reject {}: {:?}",
             desc,
             input
@@ -59,10 +34,10 @@ fn test_json_negative_cases() {
     }
 }
 
-fn test_bitmask_mid_json_object() {
-    let mut m = make_matcher(
-        JSON_GRAMMAR,
-        "root",
+#[test]
+fn bitmask_mid_json_object() {
+    let mut m = matcher_over(
+        builtin_json_grammar().unwrap(),
         &["{", "}", "\"", "name", ":", " ", "42", "true", "[", "]"],
     );
 
@@ -91,7 +66,8 @@ fn test_bitmask_mid_json_object() {
     );
 }
 
-fn test_json_schema_optional_fields() {
+#[test]
+fn json_schema_optional_fields() {
     let schema = r#"{
         "type": "object",
         "properties": {
@@ -107,8 +83,8 @@ fn test_json_schema_optional_fields() {
     };
     let g = json_schema_to_grammar(schema, &opts).unwrap();
 
-    assert!(is_grammar_accept_string_g(&g, r#"{}"#));
-    assert!(is_grammar_accept_string_g(&g, r#"{"a":42}"#));
-    assert!(is_grammar_accept_string_g(&g, r#"{"a":42,"b":"hello"}"#));
-    assert!(!is_grammar_accept_string_g(&g, r#"{"b":"hello","a":42}"#));
+    assert!(grammar_accepts(&g, r#"{}"#));
+    assert!(grammar_accepts(&g, r#"{"a":42}"#));
+    assert!(grammar_accepts(&g, r#"{"a":42,"b":"hello"}"#));
+    assert!(!grammar_accepts(&g, r#"{"b":"hello","a":42}"#));
 }

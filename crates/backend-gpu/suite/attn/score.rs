@@ -1,5 +1,5 @@
 //! The score capture over more query heads than its workgroup memory stages
-//! at once, and over heads 512 wide, against a host reference: a lane's last
+//! at once, over kv heads it stages in parts, and over heads 512 wide, against a host reference: a lane's last
 //! rows' softmax over its keys, summed over the heads and averaged.
 
 use backend_gpu::kernels_slang::Tensor;
@@ -25,7 +25,14 @@ fn a_capture_of_many_or_wide_heads_answers_the_reference() {
     };
     let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
     let slots = 3 * PAGE;
-    for (heads, kv_heads, hd) in [(40usize, 8usize, 128usize), (8, 2, 512)] {
+    // (the last three stage their kv heads a dispatch at a time in 16 KiB)
+    for (heads, kv_heads, hd) in [
+        (40usize, 8usize, 128usize),
+        (8, 2, 512),
+        (40, 40, 128),
+        (52, 52, 128),
+        (102, 34, 128),
+    ] {
         let one = gpu.one_segment();
         let ((keys, kr), (values, _)) = gpu.up_planes(
             &noise(1, slots * kv_heads * hd),
@@ -92,9 +99,13 @@ fn a_capture_of_many_or_wide_heads_answers_the_reference() {
                     bytes,
                 )
             });
+            // (a mass a key, brought near one: a head left out is past the
+            // tolerance)
+            let near_one = 10.0 * CONTEXT as f32;
+            let got = gpu.down_f32(at.scores.buf, CONTEXT);
             close(
-                &gpu.down_f32(at.scores.buf, CONTEXT),
-                &want,
+                &(got.iter().map(|m| m * near_one)).collect::<Vec<_>>(),
+                &(want.iter().map(|m| m * f64::from(near_one))).collect::<Vec<_>>(),
                 &format!("{heads} heads of {hd} in {bytes} bytes"),
             );
         }

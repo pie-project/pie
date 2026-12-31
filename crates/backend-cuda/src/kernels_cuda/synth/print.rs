@@ -122,11 +122,6 @@ fn operands(e: &Expr) -> Vec<Operand> {
     }
 }
 
-/// `kernel`'s body, its source.
-pub fn body(kernel: &Kernel) -> Result<String, Unprinted> {
-    body_with(kernel, None)
-}
-
 /// A pair-packed turn: the row's vectors laid out so the few a select turns
 /// (a wide head's rotated pairs, where the rotary dims are a part of it) sit
 /// on the first threads, whole warps of them, and the select's turned arm
@@ -578,13 +573,8 @@ fn elements(
     Ok(())
 }
 
-/// [`body`], its vectors laid out and its turn computed where taken as
-/// `packing` says.
-pub fn body_with(kernel: &Kernel, packing: Option<&Packing>) -> Result<String, Unprinted> {
-    body_with_specs(kernel, packing, 0)
-}
-
-/// [`body_with`], declaring `spec_count` Tier 2 [`poem_loop::SpecScalar`]
+/// `kernel` printed as `struct Body`, `packing` its turned vectors, declaring
+/// `spec_count` Tier 2 [`poem_loop::SpecScalar`]
 /// fields (`unsigned spec[spec_count];`) inside `struct Body` so two regions
 /// differing only in `eps`/`scale`/`softcap` share one compiled CUDA unit.
 pub fn body_with_specs(

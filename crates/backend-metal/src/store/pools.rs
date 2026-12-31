@@ -721,7 +721,6 @@ pub struct Pools {
     shape_rows: [Vec<u32>; 2],
     /// Each distinct set of record slots a state row's pieces lie in.
     bands: Vec<Vec<u32>>,
-    rs: Option<RsRows>,
     /// A windowed load's rings ([`Rows::ring`]).
     ring: Option<RingRows>,
     /// The page tables a fire stages, by the list each pages.
@@ -919,7 +918,6 @@ impl Pools {
             } else {
                 rows.bands
             },
-            rs: rows.rs,
             ring: rows.ring,
             tables: rows.tables,
             rows: rows.rows,
@@ -1109,12 +1107,6 @@ impl Pools {
             .flatten()
             .map(|&slot| record.get(slot as usize).map_or(-1, |&id| id as i32))
             .collect()
-    }
-
-    /// The rs buffer's place in a record, where the load buffers one.
-    #[must_use]
-    pub fn rs_rows(&self) -> Option<&RsRows> {
-        self.rs.as_ref()
     }
 
     /// A lane's rs-list pages as kernels address them, in token order from
@@ -1459,16 +1451,6 @@ impl Pools {
         }
     }
 
-    /// The most pages a seat takes in any window list.
-    #[must_use]
-    pub fn window_pages_per_slot(&self) -> u32 {
-        (0..MAX_WINDOWS)
-            .filter(|&k| self.layout.window(k).is_some())
-            .map(|k| self.window_paging(k).pages_per_slot)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// A window list `k` page's bytes: what its page id steps by in a
     /// chunk ([`super::pool::PageIds`]).
     fn window_stride(&self, k: usize) -> u64 {
@@ -1535,11 +1517,6 @@ impl Pools {
             u64::from(chunk) * self.layout.chunk_bytes + u64::from(index) * window.slot_bytes,
             self.pool.slot_page(chunk * per + index, per),
         ))
-    }
-
-    /// Window table `k`'s slot bytes.
-    pub fn window_slot_bytes(&self, k: usize) -> Result<u64> {
-        Ok(self.shape(WINDOWS[k.min(MAX_WINDOWS - 1)])?.slot_bytes)
     }
 
     /// Window table `k`'s slots a chunk.
@@ -1916,24 +1893,6 @@ impl Pools {
         self.pool.host_runs(offset, len)
     }
 
-    /// Test builds (`test-slot-fill`): each `(offset, len)` the runtime
-    /// gave back, poisoned on the host ([`Pool::poison`]); a range in a
-    /// segment released since is no memory any more and is passed over.
-    /// The ranges poisoned. Test builds alone, and only for ranges the
-    /// runtime gave back: slots no holder keeps, every fire and copy that
-    /// touched them retired or landed (`SlotPool`'s give-back), which is
-    /// [`Pool::poison`]'s contract.
-    #[cfg(feature = "test-slot-fill")]
-    pub fn poison_ranges(&self, ranges: &[(u64, u64)]) -> usize {
-        let committed = u64::from(self.pool.committed_chunks()) * self.layout.chunk_bytes;
-        ranges
-            .iter()
-            .filter(|&&(offset, len)| offset + len <= committed)
-            // SAFETY: the ranges are given back, as above.
-            .filter(|&&(offset, len)| unsafe { self.pool.poison(offset, len) }.is_ok())
-            .count()
-    }
-
     /// `into.len()` bytes at `offset` of the pool's buffer, read on the host.
     pub fn read_span(&self, offset: u64, into: &mut [u8]) -> Result<()> {
         self.pool.read(offset, into)
@@ -2021,16 +1980,6 @@ impl Pools {
     /// Backs the span's top `segments` for state ([`Pool::commit_span`]).
     pub fn commit_span(&mut self, segments: u32) -> Result<()> {
         self.pool.commit_span(segments)
-    }
-
-    /// Gives back the span's segments past the top `segments`.
-    ///
-    /// # Safety
-    ///
-    /// As [`Pool::release_span`].
-    pub unsafe fn release_span(&mut self, segments: u32) -> Result<()> {
-        // SAFETY: the caller's contract.
-        unsafe { self.pool.release_span(segments) }
     }
 
     /// Zeroes `len` bytes at `offset` of the pool's buffer on the host,
@@ -3479,27 +3428,6 @@ impl Pools {
             .iter_mut()
             .flat_map(super::streamed::Cache::release)
             .collect()
-    }
-
-    /// See `WeightCache::uses`. No frame is in flight.
-    pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
-        let mut uses = Vec::new();
-        for cache in self
-            .weight_caches
-            .iter_mut()
-            .filter(|cache| !cache.ringed())
-        {
-            cache.uses(&mut uses)?;
-        }
-        Ok(engine::chunk::WeightUses {
-            uses,
-            held: self
-                .weight_caches
-                .iter()
-                .filter(|cache| !cache.ringed())
-                .map(super::streamed::Cache::held)
-                .collect(),
-        })
     }
 
     /// Whether a weight slot is named in a chunk the seat runs take, where a

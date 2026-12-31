@@ -454,17 +454,19 @@ impl<'a> Builder<'a> {
     /// `w` lands columns `start .. start + len` of the checkpoint's tensor
     /// `from`, its last axis. A raw tensor is sliced; MLX affine codes are
     /// read by naming their planes, each sliced over the same columns: the
-    /// words, the scales and the biases, a range that keeps whole groups.
+    /// words, the scales and the biases, a range that keeps whole groups, of
+    /// a row `row` columns wide.
     pub fn read_columns(
         &mut self,
         w: &Weight,
         from: impl Into<String>,
         start: i64,
         len: i64,
+        row: Option<i64>,
     ) -> Result<(), Error> {
         let w = &self.laid(w);
         let from = from.into();
-        if recorded(|| format!("read_columns {w:?} {from:?} {start} {len}")) {
+        if recorded(|| format!("read_columns {w:?} {from:?} {start} {len} {row:?}")) {
             return Ok(());
         }
         self.whole_checkpoint(w)?;
@@ -474,7 +476,7 @@ impl<'a> Builder<'a> {
             self.tensors.extend(read);
             return Ok(());
         }
-        let read = affine_columns(self.src, w, &from, start, len)?;
+        let read = affine_columns(self.src, w, &from, start, len, row)?;
         self.tensors.extend(read);
         Ok(())
     }
@@ -745,7 +747,6 @@ impl<'a> Builder<'a> {
         Ok(ModelContract {
             alignment: ALIGNMENT,
             tensors,
-            groups: Vec::new(),
             factors,
         })
     }
@@ -1357,7 +1358,6 @@ pub fn join_read(
                 s
             }),
             zero_points: lead.zero_points.as_deref().map(rename),
-            composite_axis: None,
             visibility: lead.visibility,
         });
     }
@@ -2947,12 +2947,16 @@ fn column_axis(src: &ztensor::Source, name: &str) -> Result<u8, Error> {
 
 /// Columns `start .. start + len` of the MLX affine bank `from`, read as
 /// `w`'s planes: its words, scales and biases each sliced over the columns.
+/// The bits and the grouping its row is packed at are told by `row`, the
+/// columns it holds: words and scales alone fit several, so a reader that
+/// states none is refused.
 fn affine_columns(
     src: &ztensor::Source,
     w: &Weight,
     from: &str,
     start: i64,
     len: i64,
+    row: Option<i64>,
 ) -> Result<Vec<TensorContract>, Error> {
     let refuse = |detail: String| Error::Illegible {
         name: w.name.clone(),
@@ -2966,22 +2970,13 @@ fn affine_columns(
         .get(&scales)
         .and_then(|t| t.shape().last().copied())
         .map(|n| i64::try_from(n).expect("an extent inside i64"));
-    // The plane is wider than `w`: read at its dtype where that groups it as
-    // it is stored, else as MLX groups, a scale to 64 columns.
-    let stored = match w.dtype {
-        Dtype::U4g64
-        | Dtype::U8g64
-        | Dtype::U4g32
-        | Dtype::U2g32
-        | Dtype::U2g64
-        | Dtype::U2g128
-            if unpacked_extents(src, w, from)?.last()
-                == groups.map(|g| g * i64::from(group_of(w.dtype))).as_ref() =>
-        {
-            w.dtype
-        }
-        _ => mlx_stored(src, w, from, 64 * groups.unwrap_or(0).max(1))?,
+    let Some(row) = row.filter(|row| *row > 0) else {
+        return Err(refuse(format!(
+            "`{from}` holds packed codes, and the importer reads columns of it without \
+             stating how many a row has (`b.read_columns(..., row = ...)`)"
+        )));
     };
+    let stored = mlx_stored(src, w, from, row)?;
     let stored_w = Weight {
         dtype: stored,
         ..w.clone()
@@ -5506,13 +5501,11 @@ mod tests {
             encoding: checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16),
             scales: None,
             zero_points: None,
-            composite_axis: None,
             visibility: checkpoint::types::Visibility::Public,
         };
         let mut contract = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
@@ -5528,7 +5521,6 @@ mod tests {
         let mut odd = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 6)],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
@@ -5588,11 +5580,12 @@ mod tests {
         let landed = |dtype: Dtype| {
             let w = Weight::sym("w", [1, 64], dtype);
             let layouts = [("t.weight".to_string(), affine.clone())].into();
-            let tensors = layout::stating(layouts, || affine_columns(&src, &w, "t.weight", 64, 64));
+            let tensors = layout::stating(layouts, || {
+                affine_columns(&src, &w, "t.weight", 64, 64, Some(256))
+            });
             let contract = ModelContract {
                 alignment: 64,
                 tensors: tensors.expect("the columns are read"),
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let target = checkpoint::plan::StorageTarget {
@@ -5613,6 +5606,13 @@ mod tests {
             })
             .collect();
         assert_eq!(landed(Dtype::Bf16), values);
+        let w = Weight::sym("w", [1, 64], Dtype::U4g64);
+        let layouts = [("t.weight".to_string(), affine)].into();
+        let unstated = layout::stating(layouts, || {
+            affine_columns(&src, &w, "t.weight", 64, 64, None)
+        });
+        let why = unstated.expect_err("no width stated").to_string();
+        assert!(why.contains("how many a row has"), "{why}");
     }
 
     /// Where u4g32 is asked of i4g32 codes, or u8g32 of i8g32 ones, they land
@@ -5773,7 +5773,6 @@ mod tests {
             let contract = ModelContract {
                 alignment: 64,
                 tensors: computed(&src, &w, expr)?,
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let target = checkpoint::plan::StorageTarget {
@@ -5820,7 +5819,6 @@ mod tests {
                 .into_iter()
                 .flat_map(|w| read(w).expect("a read"))
                 .collect(),
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let told = requantized(&contract, &src).expect("told");
@@ -6188,7 +6186,6 @@ mod tests {
             let mut contract = checkpoint::contract::ModelContract {
                 alignment: 1,
                 tensors: [leg("q", unit.clone()), leg("k", second)].concat(),
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let join = crate::Join {
@@ -6301,7 +6298,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -6406,7 +6402,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -6528,7 +6523,6 @@ mod tests {
         let contract = ModelContract {
             alignment: 64,
             tensors: landed,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let target = checkpoint::plan::StorageTarget {
@@ -6619,7 +6613,6 @@ mod tests {
         let contract = ModelContract {
             alignment: 64,
             tensors,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let target = checkpoint::plan::StorageTarget {

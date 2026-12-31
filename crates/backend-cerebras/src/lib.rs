@@ -10,11 +10,9 @@ pub mod chip;
 pub mod config;
 pub mod device;
 mod facts;
-pub mod floor;
 pub mod guest;
 #[path = "kernels_cerebras/lib.rs"]
 pub mod kernels_cerebras;
-pub mod plugins;
 pub mod prepare;
 pub mod reading;
 pub mod sdk;
@@ -41,6 +39,3 @@ pub fn open(
         contract_for,
     )))
 }
-
-/// The fusions this backend implements: none.
-pub static FUSIONS: [poem_ir::KernelSpec; 0] = [];

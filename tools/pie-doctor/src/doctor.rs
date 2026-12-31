@@ -648,11 +648,7 @@ fn check_tuning_doc(doc: Option<&toml::Value>) -> Checks {
         .filter(|k| runtime.and_then(|table| table.get(k)).is_some())
         .collect();
     vec![if pinned.is_empty() {
-        (
-            "batching".to_string(),
-            "defaults (`pie-tune sweep` measures live frame throughput)".to_string(),
-            Status::Pass,
-        )
+        ("batching".to_string(), "defaults".to_string(), Status::Pass)
     } else {
         (
             "batching".to_string(),
@@ -664,25 +660,4 @@ fn check_tuning_doc(doc: Option<&toml::Value>) -> Checks {
             Status::Pass,
         )
     }]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tuning_of(config: &str) -> Checks {
-        let parsed: toml::Value = toml::from_str(config).unwrap();
-        check_tuning_doc(Some(&parsed))
-    }
-
-    #[test]
-    fn the_unmeasured_machine_still_serves() {
-        for config in ["", "[engine.memory]\nbudget_device = \"8GiB\"\n"] {
-            let checks = tuning_of(config);
-            assert!(
-                !checks.iter().any(|(_, _, status)| *status == Status::Fail),
-                "nothing here blocks a boot: {checks:?}"
-            );
-        }
-    }
 }

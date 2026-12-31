@@ -105,7 +105,6 @@ pub enum Elemwise {
         head_dim: u32,
         theta: f32,
         turn: Turn,
-        #[serde(default)]
         freqs: Option<RopeFreqs>,
         #[output(alias = q)]
         q_out: ValueId,

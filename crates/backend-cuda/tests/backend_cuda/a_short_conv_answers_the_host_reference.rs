@@ -6,75 +6,17 @@
 //! compared. The plain conv's taps are a tenth of its input's, as LFM3's are:
 //! the sum less its input would not pass.
 
-use backend_cuda::device::Buffer;
+use crate::common::card::{read, tensor, upload};
+use crate::common::{Lcg, bf16, bf16_bytes, bf16s, i32_bytes};
 use backend_cuda::kernels_cuda::{RaggedTensor, RecurrentPool, Segments, Snapshots, Tensor};
 use poem_ir::Dtype;
 
 const K: usize = 4;
 const SLOTS: usize = 3;
 
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        #[allow(clippy::cast_precision_loss)]
-        let unit = (self.0 >> 40) as f32 / (1u64 << 24) as f32;
-        2.0 * unit - 1.0
-    }
-}
-
-fn bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
-fn bf16_value(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
-
-/// `n` bf16 draws of `scale`: their bits and values.
-fn draw(rng: &mut Lcg, n: usize, scale: f32) -> (Vec<u16>, Vec<f32>) {
-    let bits: Vec<u16> = (0..n).map(|_| bf16_bits(rng.next() * scale)).collect();
-    let values = bits.iter().map(|&b| bf16_value(b)).collect();
-    (bits, values)
-}
-
-fn upload(bits: &[u16]) -> Buffer {
-    let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
-    let mut buffer = Buffer::zeroed(bytes.len().max(16)).expect("a device buffer");
-    buffer.write(0, &bytes).expect("the bytes land");
-    buffer
-}
-
-fn upload_i32(xs: &[i32]) -> Buffer {
-    let bytes: Vec<u8> = xs.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let mut buffer = Buffer::zeroed(bytes.len().max(16)).expect("a device buffer");
-    buffer.write(0, &bytes).expect("the bytes land");
-    buffer
-}
-
-fn read_bf16(buffer: &Buffer, n: usize) -> Vec<f32> {
-    let mut bytes = vec![0u8; 2 * n];
-    buffer.read(0, &mut bytes).expect("the buffer reads");
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| bf16_value(u16::from_le_bytes(b)))
-        .collect()
-}
-
-fn tensor(buf: &Buffer, rows: usize, width: usize, dtype: Dtype) -> Tensor {
-    Tensor::new(
-        buf.ptr(),
-        u32::try_from(rows).unwrap(),
-        u32::try_from(width).unwrap(),
-        dtype,
-    )
+/// `n` bf16 draws of `scale`.
+fn draw(rng: &mut Lcg, n: usize, scale: f32) -> Vec<f32> {
+    (0..n).map(|_| bf16(rng.wide() * scale)).collect()
 }
 
 /// Lanes of `lens` rows over `slots`: (step, adds_input, channels, groups of own taps).
@@ -84,22 +26,22 @@ fn check(lens: Option<&[usize]>, slots: &[i32], adds_input: bool, c: usize, grou
     let lane_rows: Vec<usize> = lens.map_or_else(|| vec![1; slots.len()], <[usize]>::to_vec);
     let rows: usize = lane_rows.iter().sum();
     let taps_scale = if adds_input { 0.6 } else { 0.06 };
-    let (x_bits, x) = draw(&mut rng, rows * c, 2.0);
-    let (w_bits, w) = draw(&mut rng, c * K, taps_scale);
-    let (own_bits, own) = draw(&mut rng, rows * groups.max(1) * K, taps_scale);
-    let (s_bits, s0) = draw(&mut rng, SLOTS * K * c, 1.0);
+    let x = draw(&mut rng, rows * c, 2.0);
+    let w = draw(&mut rng, c * K, taps_scale);
+    let own = draw(&mut rng, rows * groups.max(1) * K, taps_scale);
+    let s0 = draw(&mut rng, SLOTS * K * c, 1.0);
 
-    let x_buf = upload(&x_bits);
-    let w_buf = upload(&w_bits);
-    let own_buf = upload(&own_bits);
-    let s_buf = upload(&s_bits);
-    let ids_buf = upload_i32(slots);
-    let y_buf = upload(&vec![0u16; rows * c]);
+    let x_buf = upload(&bf16_bytes(&x));
+    let w_buf = upload(&bf16_bytes(&w));
+    let own_buf = upload(&bf16_bytes(&own));
+    let s_buf = upload(&bf16_bytes(&s0));
+    let ids_buf = upload(&i32_bytes(slots));
+    let y_buf = upload(&vec![0; 2 * rows * c]);
     let mut indptr = vec![0i32];
     for &len in &lane_rows {
         indptr.push(indptr.last().copied().unwrap_or(0) + i32::try_from(len).unwrap());
     }
-    let indptr_buf = upload_i32(&indptr);
+    let indptr_buf = upload(&i32_bytes(&indptr));
     let pool = RecurrentPool {
         slab: Tensor::ABSENT,
         slot_ids: tensor(&ids_buf, slots.len(), 1, Dtype::I32),
@@ -181,13 +123,17 @@ fn check(lens: Option<&[usize]>, slots: &[i32], adds_input: bool, c: usize, grou
             "alone"
         }
     );
-    for (at, (g, want)) in read_bf16(&y_buf, rows * c).iter().zip(&want_y).enumerate() {
+    for (at, (g, want)) in bf16s(&read(&y_buf, 2 * rows * c))
+        .iter()
+        .zip(&want_y)
+        .enumerate()
+    {
         assert!(
             (g - want).abs() <= 1e-2 * want.abs().max(0.05),
             "{what}: output {at}: {g} where the host answers {want}"
         );
     }
-    for (at, (g, want)) in read_bf16(&s_buf, want_s.len())
+    for (at, (g, want)) in bf16s(&read(&s_buf, 2 * want_s.len()))
         .iter()
         .zip(&want_s)
         .enumerate()

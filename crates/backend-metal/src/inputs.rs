@@ -915,18 +915,6 @@ impl Inputs {
         })
     }
 
-    /// The fire's `lanes` beam fault words, after it lands.
-    pub fn beam_faults(&self, lanes: u32) -> Result<Vec<u32>> {
-        let mut raw = vec![0u8; lanes as usize * 4];
-        self.store.read(self.beam.faults, &mut raw)?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
-
     /// Reserves the fire's staged regions, smallest first: a fire stages
     /// a prefix of each field (its rows' and lanes' share), and only the
     /// span's heaps under what it touches are mapped

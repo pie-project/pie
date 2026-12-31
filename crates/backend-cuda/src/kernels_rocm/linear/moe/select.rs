@@ -430,7 +430,7 @@ pub(crate) fn select_gemv(
     const VEC_WIDTH: u32 = 8;
 
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
+    reads(op, "the bank", bank.dtype, x.dtype)?;
     let fan = selected(op, x, routes, y)?;
     if x.dtype == Dtype::F32 {
         let k = stated(op, nonzero(op, "K, the bank's input width", x.width)?)?;

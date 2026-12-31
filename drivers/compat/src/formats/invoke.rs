@@ -3,6 +3,7 @@
 //! writes its turns its own way, in a module of its own; a route's
 //! `args` say which is its ([`Format`]).
 
+use crate::tools::schema;
 pub use crate::tools::xml as calls;
 pub mod dots;
 pub mod ernie;
@@ -141,7 +142,7 @@ impl Format {
     pub fn typed(self, name: &str, arguments: String, tools: &[String]) -> String {
         match self {
             Self::GigaChat => arguments,
-            _ => calls::typed(name, &arguments, tools),
+            _ => schema::typed(name, &arguments, tools),
         }
     }
 

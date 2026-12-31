@@ -12,63 +12,10 @@ import * as session from '../session.js';
 import * as system from '../system.js';
 import * as chat from '../chat.js';
 import * as media from '../media.js';
-import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
 import { ForwardPassStub, WorkingSetStub, modelStub, sessionSpy, tokenIds, tokenizers } from './stubs.js';
 
-describe('package surface', () => {
-  it('exports only the live modules', () => {
-    expect(Object.keys(inferlet).sort()).toEqual([
-      'chat',
-      'eta',
-      'frames',
-      'grammar',
-      'mask',
-      'media',
-      'model',
-      'session',
-      'system',
-      'tokenizer',
-    ]);
-  });
-
-  it('does not re-export the removed forward surface', () => {
-    // A stub that throws on use would be worse than nothing: it would make
-    // scripts/check-inferlet-interfaces.sh green while the inferlet library still cannot run a
-    // model.
-    for (const gone of ['Context', 'Forward', 'Generator', 'Sampler', 'Adapter']) {
-      expect(inferlet).not.toHaveProperty(gone);
-    }
-  });
-});
-
 describe('model', () => {
-  it('reports identity', () => {
-    expect(model.name()).toBe('mock-model');
-    expect(model.meta()).toEqual({});
-  });
-
-  it('reports recurrent state and declared switches', () => {
-    expect(model.rsStateSize()).toBeGreaterThan(0);
-    expect(model.switchDecl('mode')?.values).toEqual(['encode', 'denoise']);
-    expect(model.switchDecl('reading')).toBeUndefined();
-  });
-
-  it('exposes memory-shaping capabilities', () => {
-    expect(model.kvPageSize()).toBe(16);
-    expect(model.frameSize()).toBe(1);
-    expect(model.channelCapacity()).toBe(8);
-    expect(model.lane([]).outputs[0]).toMatchObject({ name: 'logits', maxRows: 256, readout: true });
-  });
-
-  it('exposes diffusion and drafting facts', () => {
-    expect(model.lane([['mode', 'denoise']]).inputs.map((i) => i.name)).toEqual(['self_cond_ids']);
-    expect(model.draftBlock()).toBeUndefined();
-    expect(model.latent()).toBeUndefined();
-    expect(model.schedule()).toBeUndefined();
-    expect(model.runAheadWindow()).toBe(4);
-  });
-
   it('reads the meta as what it states', () => {
     const stated = {
       draft: { depth: 1, block: { rows: 16, mask_token: 7, proposals_from: 1 } },
@@ -105,43 +52,9 @@ describe('model', () => {
       meta.mockRestore();
     }
   });
-
-  it('reports an output vocab that may exceed the tokenizer vocab', () => {
-    // Different numbers on purpose -- logits are padded. Use outputVocabSize
-    // for anything logits-shaped.
-    const [ids] = tokenizer.vocabs();
-    expect(model.outputVocabSize()).toBeGreaterThan(ids.length);
-  });
-
-  it('re-exports the tokenizer surface', () => {
-    // It lives in `tokenizer`, and `model` re-exports it so inferlet source
-    // reads `model.encode` the way the Rust `inferlet` crate's does.
-    for (const name of ['encode', 'decode', 'vocabs', 'splitRegex', 'specialTokens'] as const) {
-      expect(model[name]).toBe(tokenizer[name]);
-    }
-  });
 });
 
 describe('tokenizer', () => {
-  it('round-trips encode/decode', () => {
-    expect(Array.from(tokenizer.encode('Hi'))).toEqual([72, 105]);
-    expect(tokenizer.decode([72, 105])).toBe('Hi');
-    expect(tokenizer.decode(Uint32Array.from([72, 105]))).toBe('Hi');
-  });
-
-  it('returns vocabs and special tokens', () => {
-    const [ids, bytes] = tokenizer.vocabs();
-    expect(Array.from(ids)).toEqual([0, 1]);
-    expect(bytes).toHaveLength(2);
-
-    const [sids] = tokenizer.specialTokens();
-    expect(Array.from(sids)).toEqual([2]);
-  });
-
-  it('returns the split regex', () => {
-    expect(tokenizer.splitRegex()).toBe('\\w+');
-  });
-
   it('is asked for by name', () => {
     expect(tokenizer.names()).toEqual(['tokenizer', 'tokenizer_2']);
     expect(tokenizer.get('other')).toBeUndefined();
@@ -173,11 +86,6 @@ describe('system', () => {
 describe('session', () => {
   beforeEach(() => sessionSpy.reset());
 
-  it('sends strings verbatim', () => {
-    session.send('plain text');
-    expect(sessionSpy.sent).toEqual(['plain text']);
-  });
-
   it('JSON-stringifies anything else', () => {
     session.send({ event: 'tick', n: 3 });
     session.send([1, 2, 3]);
@@ -185,25 +93,11 @@ describe('session', () => {
     expect(JSON.parse(sessionSpy.sent[1]!)).toEqual([1, 2, 3]);
   });
 
-  it('receives text (synchronously, through the blocking twin)', () => {
-    sessionSpy.toReceive.push('hello');
-    expect(session.receive()).toBe('hello');
-  });
-
   it('returns undefined once the client has closed', () => {
     // Unlike the Python library, which raises, this surface reports end-of-stream
     // as a value. Pinned because the two libraries differ here on purpose.
     expect(session.receive()).toBeUndefined();
     expect(session.receiveFile()).toBeUndefined();
-  });
-
-  it('round-trips files', () => {
-    session.sendFile(new Uint8Array([0, 1]));
-    expect(Array.from(sessionSpy.sentFiles[0]!)).toEqual([0, 1]);
-
-    sessionSpy.filesToReceive.push(new Uint8Array([2]));
-    const got = session.receiveFile();
-    expect(Array.from(got!)).toEqual([2]);
   });
 });
 

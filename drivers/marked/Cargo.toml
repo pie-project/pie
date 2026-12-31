@@ -6,3 +6,4 @@ description = "A byte tokenizer with ChatML's added tokens, for the drivers' tes
 
 [dependencies]
 inferlet = { path = "../../crates/inferlet" }
+serde_json = { version = "1.0", features = ["preserve_order"] }

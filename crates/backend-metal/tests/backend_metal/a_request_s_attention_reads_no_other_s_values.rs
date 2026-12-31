@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! Requests that share a tile of the paged attention: one's answer is, bit for
 //! bit, the same whatever the others' keys or values hold, by every kernel a
 //! prompt or a verify may take, over bf16 and 8-bit pools, whole and windowed.
@@ -235,10 +234,10 @@ impl Fire<'_> {
 
 #[test]
 fn a_request_s_attention_reads_no_other_s_values() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let pipelines = Pipelines::new();
     let mut follows = Vec::new();
     for form in &FORMS {

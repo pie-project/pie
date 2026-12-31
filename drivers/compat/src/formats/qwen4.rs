@@ -14,6 +14,7 @@ pub mod demux;
 pub mod forced;
 pub mod prompt;
 
+use crate::tools::schema::tojson;
 use inferlet::pieces::Mark;
 use serde_json::Value;
 
@@ -254,10 +255,10 @@ tool-name ::= {names}"#
 }
 
 /// A call between its `<tool_call>` tokens as its name and its arguments'
-/// JSON object, read as the encoder's `parse_assistant_response_ids` reads
-/// it: each value JSON where it reads as JSON, and a string where it does
-/// not. A value runs to the first `</parameter>` on a line of its own, so
-/// one that spells it mid-line is whole.
+/// JSON object, split as the encoder's `parse_assistant_response_ids` splits
+/// it, each value the text the model wrote. A value runs to the first
+/// `</parameter>` on a line of its own, so one that spells it mid-line is
+/// whole.
 pub fn parse_call(span: &str) -> Option<(String, String)> {
     let span = after_newline(span)?.strip_prefix("<function=")?;
     let (name, body) = split_line(span)?;
@@ -279,8 +280,7 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
             break;
         };
         let text = value[..end].strip_suffix('\r').unwrap_or(&value[..end]);
-        let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into()));
-        arguments.insert(key.to_string(), parsed);
+        arguments.insert(key.to_string(), Value::String(text.into()));
         body = &value[end + "\n</parameter>".len()..];
         opened = false;
     }
@@ -303,42 +303,6 @@ fn split_line(text: &str) -> Option<(&str, &str)> {
         .find_map(|(at, _)| Some((&text[..at], after_newline(&text[at + 1..])?)))
 }
 
-/// JSON as Python's `json.dumps(ensure_ascii=False)` writes it: `", "` and
-/// `": "` between items, keys in the order they came.
-fn tojson(value: &Value) -> String {
-    let mut out = String::new();
-    write_json(value, &mut out);
-    out
-}
-
-fn write_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&Value::String(key.clone()).to_string());
-                out.push_str(": ");
-                write_json(item, out);
-            }
-            out.push('}');
-        }
-        scalar => out.push_str(&scalar.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,7 +315,7 @@ mod tests {
             ("", "f {}"),
             (
                 "<parameter=a>\nx\n</parameter>\n<parameter=b>\n3\n</parameter>\n",
-                r#"f {"a":"x","b":3}"#,
+                r#"f {"a":"x","b":"3"}"#,
             ),
             ("<parameter=a>\n\n</parameter>\n", r#"f {"a":""}"#),
             (
@@ -360,7 +324,7 @@ mod tests {
             ),
             (
                 "<parameter=a>\r\n{\"k\": [1]}\r\n</parameter>\r\n",
-                r#"f {"a":{"k":[1]}}"#,
+                r#"f {"a":"{\"k\": [1]}"}"#,
             ),
             ("<parameter=a>\nnever closed\n", "f {}"),
         ] {

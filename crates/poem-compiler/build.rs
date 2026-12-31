@@ -13,7 +13,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use poem_ir::{KernelSpec, PatternSpec};
+use poem_ir::{KernelSpec, PatternSpec, SpecTable};
 
 const BACKENDS: &[&str] = &["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"];
 
@@ -224,39 +224,45 @@ fn main() {
     generated.push_str("pub(crate) const BUILTIN_KERNEL_SOURCES: &[(&str, &str)] = &[\n");
     for (rel, path) in &embedded_sources {
         let abs = path.to_string_lossy();
-        if rel.starts_with("wgpu/") {
-            generated.push_str(&format!("    ({rel:?}, include_str!({abs:?})),\n"));
+        // CUDA and ROCm compile a launch's source as they load; the others' engines
+        // carry theirs built or embedded, and this crate's tests alone read them here.
+        let read = if rel.starts_with("cuda/") || rel.starts_with("rocm/") {
+            "not(target_arch = \"wasm32\")"
         } else {
-            generated.push_str(&format!(
-                "    #[cfg(not(target_arch = \"wasm32\"))]\n    ({rel:?}, include_str!({abs:?})),\n"
-            ));
-        }
+            "test"
+        };
+        generated.push_str(&format!(
+            "    #[cfg({read})]\n    ({rel:?}, include_str!({abs:?})),\n"
+        ));
     }
     generated.push_str("];\n\n");
     generated.push_str(&format!(
         "pub(crate) const SOURCES_DIGESTS: &[(&str, [u8; 32])] = &{sources_digests:?};\n\n"
     ));
 
-    for (&target, pats) in &backend_patterns {
-        let fname = format!("builtin_patterns_{target}.bin");
-        let bytes = rmp_serde::to_vec_named(pats).expect("encode builtin patterns");
-        fs::write(out_dir.join(&fname), &bytes).expect("write builtin patterns");
-        let upper = target.to_ascii_uppercase();
+    // (a target of no manifest has its sources' digest alone)
+    generated.push_str("pub(crate) fn builtin() -> Vec<super::Builtin> {\n    Vec::from([\n");
+    for (target, specs) in backend_specs.into_iter().filter(|(_, s)| !s.is_empty()) {
+        let patterns = format!("builtin_patterns_{target}.bin");
+        let bytes = rmp_serde::to_vec_named(&backend_patterns[target]).expect("encode patterns");
+        fs::write(out_dir.join(&patterns), &bytes).expect("write builtin patterns");
+        let specs_file = format!("builtin_specs_{target}.bin");
+        let bytes = rmp_serde::to_vec_named(&SpecTable::of(specs)).expect("encode specs");
+        fs::write(out_dir.join(&specs_file), &bytes).expect("write builtin specs");
+        // A tab runs WebGPU's kernels and no other's.
+        if target != "wgpu" {
+            generated.push_str("    #[cfg(not(target_arch = \"wasm32\"))]\n");
+        }
+        let table = |file: &str| format!("include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"))");
         generated.push_str(&format!(
-            "pub(crate) const BUILTIN_PATTERNS_{upper}_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{fname}\"));\n"
+            "    super::Builtin {{\n        target: {target:?},\n        \
+             patterns: std::sync::LazyLock::new(|| super::patterns({})),\n        \
+             specs: std::sync::LazyLock::new(|| super::specs({})),\n    }},\n",
+            table(&patterns),
+            table(&specs_file),
         ));
     }
-    generated.push('\n');
-
-    for (&target, specs) in &backend_specs {
-        let fname = format!("builtin_specs_{target}.bin");
-        let bytes = rmp_serde::to_vec_named(specs).expect("encode builtin specs");
-        fs::write(out_dir.join(&fname), &bytes).expect("write builtin specs");
-        let upper = target.to_ascii_uppercase();
-        generated.push_str(&format!(
-            "pub(crate) const BUILTIN_SPECS_{upper}_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{fname}\"));\n"
-        ));
-    }
+    generated.push_str("    ])\n}\n");
 
     fs::write(out_dir.join("builtin_kernels.rs"), generated).expect("write builtin_kernels.rs");
 }

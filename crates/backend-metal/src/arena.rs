@@ -272,12 +272,6 @@ impl Arena {
         self.io_total(self.rungs.len().saturating_sub(1))
     }
 
-    /// The rungs, their staged regions laid.
-    #[must_use]
-    pub fn rung_count(&self) -> usize {
-        self.rungs.len()
-    }
-
     /// The whole arena's bytes: the widest carve.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -306,13 +300,6 @@ impl Arena {
     /// and rs scratch.
     fn carve_top(&self) -> u64 {
         self.scratch_at() - self.over_carve(self.current)
-    }
-
-    /// The smallest rung's tokens: where the runtime starts an on-demand
-    /// pool's rung.
-    #[must_use]
-    pub fn floor_tokens(&self) -> u32 {
-        self.rungs.first().map_or(1, |(tokens, _)| *tokens)
     }
 
     /// Where the span ends in its buffer: the plane's end.

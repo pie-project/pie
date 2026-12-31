@@ -22,9 +22,9 @@ using IdType = std::int32_t;
 // its normalized output straight from global memory, and lands the row's
 // output and log-sum-exp. A row of no partials lands zeros and -inf, one
 // partial lands as it stands. `win` is the staged `(count, start)` seat.
-// With `sinks`, each head's output is scaled as `sink_rescale` scales it,
-// by 1 / (1 + exp(sink - lse)), from the f32 sum before it rounds. Rows lie
-// HEAD_DIM apart; LIVE of their columns are folded (the rest no one's).
+// With `sinks`, each head's output is scaled by 1 / (1 + exp(sink -
+// lse)), from the f32 sum before it rounds. Rows lie HEAD_DIM apart; LIVE of
+// their columns are folded (the rest no one's).
 template <int HEAD_DIM, class S = float, int LIVE = HEAD_DIM>
 __device__ __forceinline__ void merge_partials_warp_body(
     const merge_lse::DTypeIn* __restrict__ v,
@@ -221,140 +221,6 @@ __global__ void pie_fa2_merge_persistent(
             v, s, indptr, v_merged, s_merged, hdr->num_seqs, hdr->row_offset, num_heads);
     }
     pie::pdl_launch();
-}
-
-template <class T>
-__global__ void logit_softcap(T* __restrict__ x, float cap, usize n) {
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float inv_cap = 1.f / cap;
-    const float v = Elem<T>::to_f32(x[i]);
-    x[i] = Elem<T>::from_f32(cap * tanhf(v * inv_cap));
-}
-
-// `logit_softcap` eight elements a thread, read and written 16 bytes at a
-// time: the same value for every element.
-template <class T>
-__global__ void logit_softcap_vec8(T* __restrict__ x, float cap, usize runs) {
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= runs) return;
-    const float inv_cap = 1.f / cap;
-    uint4 w = reinterpret_cast<const uint4*>(x)[i];
-    T* e = reinterpret_cast<T*>(&w);
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        e[k] = Elem<T>::from_f32(cap * tanhf(Elem<T>::to_f32(e[k]) * inv_cap));
-    }
-    reinterpret_cast<uint4*>(x)[i] = w;
-}
-
-template <class T, class S, bool ROWS>
-__device__ __forceinline__ void sink_rescale_rows(
-    Live live, T* __restrict__ o, const float* __restrict__ lse, const S* __restrict__ sinks, i32 N,
-    i32 num_q_heads, i32 head_dim) {
-    const i32 t = static_cast<i32>(blockIdx.x);
-
-    if (live.past(t)) return;
-
-    const i32 h = static_cast<i32>(blockIdx.y);
-    if (t >= N || h >= num_q_heads) return;
-
-    constexpr float kLn2 = 0.69314718055994530942f;
-    const float lse_val = lse[t * num_q_heads + h];
-    // A row's own sinks (`[rows, heads]`, Inkling 2's) or one a head.
-    const float sink = Elem<S>::to_f32(sinks[ROWS ? t * num_q_heads + h : h]);
-    float r;
-    if (!isfinite(lse_val)) {
-
-        r = 1.0f;
-    } else {
-        const float diff = lse_val * kLn2 - sink;
-        r = 1.0f / (1.0f + __expf(-diff));
-    }
-
-    const i32 row_stride = num_q_heads * head_dim;
-    T* row = o + static_cast<long long>(t) * row_stride + h * head_dim;
-    for (i32 d = static_cast<i32>(threadIdx.x); d < head_dim;
-         d += static_cast<i32>(blockDim.x)) {
-        row[d] = Elem<T>::from_f32(Elem<T>::to_f32(row[d]) * r);
-    }
-}
-
-template <class T, class S = T, bool ROWS = false>
-__global__ void sink_rescale(
-        T* __restrict__ o, const float* __restrict__ lse, const S* __restrict__ sinks, i32 N,
-        i32 num_q_heads, i32 head_dim, FireWindow win) {
-    windowed<&sink_rescale_rows<T, S, ROWS>>(
-        win, by_rows(o, 1ull * num_q_heads * head_dim), by_rows(lse, num_q_heads),
-        by_rows(sinks, (ROWS ? 1ull * num_q_heads : 0ull)), N, num_q_heads, head_dim);
-}
-
-template <class T>
-__device__ __forceinline__ void merge_lse_combine_rows(
-    Live live, const T* __restrict__ o1, const float* __restrict__ lse1, const T* __restrict__ o2,
-    const float* __restrict__ lse2, T* __restrict__ o_out, float* __restrict__ lse_out,
-    int num_heads, int head_dim) {
-    const int n = blockIdx.x;
-
-    if (live.past(n)) return;
-
-    const int h = blockIdx.y;
-
-    const float l1 = lse1[n * num_heads + h];
-    const float l2 = lse2[n * num_heads + h];
-
-    if (!isfinite(l2)) {
-
-        if (o1 != o_out) {
-            const long long off = (static_cast<long long>(n) * num_heads + h) * head_dim;
-            for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-                o_out[off + d] = o1[off + d];
-            }
-        }
-        if (lse_out != nullptr && lse_out != lse1) {
-            if (threadIdx.x == 0) lse_out[n * num_heads + h] = l1;
-        }
-        return;
-    }
-
-    if (!isfinite(l1)) {
-        const long long off = (static_cast<long long>(n) * num_heads + h) * head_dim;
-        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            o_out[off + d] = o2[off + d];
-        }
-        if (lse_out != nullptr) {
-            if (threadIdx.x == 0) lse_out[n * num_heads + h] = l2;
-        }
-        return;
-    }
-
-    const float lse_max = fmaxf(l1, l2);
-    const float w1 = exp2f(l1 - lse_max);
-    const float w2 = exp2f(l2 - lse_max);
-    const float inv_total = 1.0f / (w1 + w2);
-
-    const long long off = (static_cast<long long>(n) * num_heads + h) * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        const float v1 = Elem<T>::to_f32(o1[off + d]);
-        const float v2 = Elem<T>::to_f32(o2[off + d]);
-        o_out[off + d] = Elem<T>::from_f32((v1 * w1 + v2 * w2) * inv_total);
-    }
-
-    if (lse_out != nullptr && threadIdx.x == 0) {
-        lse_out[n * num_heads + h] = lse_max + log2f(w1 + w2);
-    }
-}
-
-template <class T>
-__global__ void merge_lse_combine(
-        const T* __restrict__ o1, const float* __restrict__ lse1, const T* __restrict__ o2,
-        const float* __restrict__ lse2, T* __restrict__ o_out, float* __restrict__ lse_out,
-        int num_heads, int head_dim, FireWindow win) {
-    windowed<&merge_lse_combine_rows<T>>(
-        win, by_rows(o1, 1ull * num_heads * head_dim), by_rows(lse1, num_heads),
-        by_rows(o2, 1ull * num_heads * head_dim), by_rows(lse2, num_heads),
-        by_rows(o_out, 1ull * num_heads * head_dim), by_rows(lse_out, num_heads), num_heads,
-        head_dim);
 }
 
 }

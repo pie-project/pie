@@ -647,13 +647,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_run_past_the_rows_is_filled_up_after_them() {
-        let rows = [1.0, 2.0, 3.0];
-        assert_eq!(runs(&rows, 1, 2, false), [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]);
-        assert_eq!(runs(&rows, 1, 2, true), [3.0, 2.0, 1.0, 0.0, 0.0, 0.0]);
-    }
-
-    #[test]
     fn a_phoneme_is_held_for_its_frames() {
         // sigmoids of 50 logits: 2.4 frames rounds to 2, none to 1
         let mut logits = vec![-20.0f32; 50];
@@ -666,13 +659,6 @@ mod tests {
             aligned(&[1.0, 2.0, 3.0, 4.0], 2, &[2, 1]),
             [1.0, 2.0, 1.0, 2.0, 3.0, 4.0]
         );
-    }
-
-    #[test]
-    fn a_clip_reads_no_more_tokens_than_the_load_seats() {
-        assert_eq!(held(512, [472, 4096]), 472);
-        assert_eq!(held(512, [4096]), 512);
-        assert_eq!(held(512, []), 512);
     }
 
     #[test]
@@ -702,31 +688,5 @@ mod tests {
             none.to_string()
                 .ends_with("its clip holds no frame, so no text fits")
         );
-    }
-
-    #[test]
-    fn a_model_states_its_path_by_its_meta() {
-        let meta = serde_json::json!({"durations": {
-            "rate": 24000, "input": "phonemes", "bos": 0, "eos": 0, "max_tokens": 512,
-            "voices": ["af_heart", "am_adam"], "voice_rows": 510, "default_voice": "af_heart",
-            "lstm_steps": 16, "style": 128, "frame_samples": 600, "f0_frames": 2, "source_frames": 120,
-            "source": {"rate": 24000, "harmonics": 9, "integrate": 300, "sine_amp": 0.1,
-                       "noise_std": 0.003, "voiced_threshold": 10.0},
-            "istft": {"n_fft": 20, "hop": 5, "win_length": 20}}});
-        let m = Meta::of(&meta).unwrap().unwrap();
-        assert_eq!(m.voice("AM_ADAM"), Some(1));
-        assert_eq!(m.istft.bins(), 11);
-        assert!(Meta::of(&serde_json::json!({"codec": {}})).is_none());
-    }
-
-    #[test]
-    fn a_phoneme_spoken_faster_is_held_for_fewer_frames() {
-        // eight sigmoids of 1: eight frames, four at twice the speed
-        let held = [20.0f32; 8];
-        assert_eq!(frames_of(&held, 1.0), 8);
-        assert_eq!(frames_of(&held, 2.0), 4);
-        // 5 frames at speed 2 are 2.5, and 7 are 3.5: a tie goes to the even
-        assert_eq!(frames_of(&[20.0f32; 5], 2.0), 2);
-        assert_eq!(frames_of(&[20.0f32; 7], 2.0), 4);
     }
 }

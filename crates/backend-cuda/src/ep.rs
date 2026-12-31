@@ -323,7 +323,7 @@ impl Seats {
 pub const DEFAULT_WORK_QUEUES: u32 = 8;
 
 /// The work queues a rank may hold at once: its compute stream and the
-/// copy, tap and side streams that run beside it.
+/// copy and side streams that run beside it.
 const QUEUES_A_RANK: u32 = 4;
 
 /// Wires `ordinals` (one rank each, in rank order) for expert parallelism
@@ -630,29 +630,12 @@ pub fn wire_ipc_bootstrap(
     ))
 }
 
-pub mod rebalance;
-
 /// One MoE layer's placement on a rank's device: the table its dispatches
 /// read, and where in the rank's loads they add each local slot's rows.
 struct Layer {
     place: crate::kernels_cuda::collective::Placement,
-    table: crate::device::Buffer,
-    /// The byte offset of the layer's `slots` u32 counters in
-    /// [`EpRank::loads`].
-    at: usize,
+    _table: crate::device::Buffer,
 }
-
-/// One plane of a routed bank on a rank: its `slots` slots, slot `s` the
-/// `slot_bytes` at `ptr + s * slot_bytes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Plane {
-    pub ptr: u64,
-    pub slot_bytes: u64,
-}
-
-/// A layer's routed banks on a rank, every plane in the trace's order, or
-/// why its slots cannot move.
-pub type Banks = std::collections::BTreeMap<u32, std::result::Result<Vec<Plane>, String>>;
 
 /// A rank's expert-parallel state: every rank's wire (its own at `rank`)
 /// and each lowered MoE layer's placement table on this device, by the
@@ -662,11 +645,8 @@ pub struct EpRank {
     pub wires: Vec<Wire>,
     pub rank: u32,
     layers: std::collections::BTreeMap<u32, Layer>,
-    /// Every layer's loads, one span, so a rebalance reads them in one copy
-    /// into `mirror` and zeroes them in one memset.
-    loads: crate::device::Buffer,
-    mirror: crate::device::Pinned,
-    banks: Banks,
+    /// Every layer's loads, one span, which its dispatches add to.
+    _loads: crate::device::Buffer,
     seats: Seats,
     seats_forked: Seats,
     /// Whether every collective is fenced ([`EpRank::fence`]): while the
@@ -676,7 +656,7 @@ pub struct EpRank {
 
 impl EpRank {
     /// The uniform placement of each `(layer, experts, slots)` the trace
-    /// dispatches, its table sized for any later rebalance.
+    /// dispatches.
     pub fn new(wires: Vec<Wire>, rank: u32, layers: &[(u32, u32, u32)]) -> Result<EpRank> {
         let ranks = wires.len() as u32;
         let mut spans = std::collections::BTreeMap::new();
@@ -685,7 +665,6 @@ impl EpRank {
         }
         let bytes = spans.values().sum::<usize>();
         let loads = crate::device::Buffer::zeroed(bytes)?;
-        let mirror = crate::device::Pinned::mapped(bytes)?;
         let mut held = std::collections::BTreeMap::new();
         let mut at = 0;
         for &(layer, experts, slots) in layers {
@@ -707,16 +686,20 @@ impl EpRank {
                 slots,
                 loads: loads.ptr() + at as u64,
             };
-            held.insert(layer, Layer { place, table, at });
+            held.insert(
+                layer,
+                Layer {
+                    place,
+                    _table: table,
+                },
+            );
             at += slots as usize * 4;
         }
         Ok(EpRank {
             wires,
             rank,
             layers: held,
-            loads,
-            mirror,
-            banks: Banks::new(),
+            _loads: loads,
             seats: Seats::default(),
             seats_forked: Seats::default(),
             fenced: core::sync::atomic::AtomicBool::new(false),
@@ -746,114 +729,6 @@ impl EpRank {
         }
         crate::device::ctx::sync(stream)?;
         self.wire().quiet.meet()
-    }
-
-    /// The routed banks this rank holds, by layer: what a rebalance copies.
-    pub fn hold_banks(&mut self, banks: Banks) {
-        self.banks = banks;
-    }
-
-    /// A layer's bank planes on this rank, or why they cannot move.
-    pub fn planes(&self, layer: u32) -> std::result::Result<&[Plane], String> {
-        match self.banks.get(&layer) {
-            Some(Ok(planes)) => Ok(planes),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err(format!("layer {layer} holds no routed bank on this rank")),
-        }
-    }
-
-    /// Each layer's `(layer, experts, slots, stride)`.
-    pub fn layers(&self) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
-        (self.layers.iter()).map(|(&l, layer)| {
-            (
-                l,
-                layer.place.experts,
-                layer.place.slots,
-                layer.place.stride,
-            )
-        })
-    }
-
-    /// Enqueues on `stream` (of this rank's device) the copy of every
-    /// layer's loads into the host mirror, then their zeroing. The rank's
-    /// dispatches must have finished; [`EpRank::taken_loads`] reads the
-    /// mirror once `stream` has.
-    pub fn take_loads(&mut self, stream: *mut core::ffi::c_void) -> Result<()> {
-        let bytes = self.loads.bytes();
-        crate::device::alloc::copy_any(stream, self.mirror.host() as u64, self.loads.ptr(), bytes)?;
-        self.loads.zero_span_on(stream, 0, bytes)
-    }
-
-    /// Each layer's rows per local slot as the last [`EpRank::take_loads`]
-    /// left them in the mirror.
-    #[must_use]
-    pub fn taken_loads(&self) -> std::collections::BTreeMap<u32, Vec<u32>> {
-        (self.layers.iter())
-            .map(|(&l, layer)| {
-                let bytes = self.mirror.read(layer.at, layer.place.slots as usize * 4);
-                let loads = (bytes.as_chunks::<4>().0.iter())
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
-                (l, loads)
-            })
-            .collect()
-    }
-
-    /// Exports movable per-layer expert weight planes for [`comm::GpuExpertExchanger`].
-    #[must_use]
-    pub fn expert_planes_for_comm(
-        &self,
-    ) -> std::collections::BTreeMap<u32, Vec<comm::ExpertPlane>> {
-        self.banks
-            .iter()
-            .filter_map(|(&layer, res)| {
-                res.as_ref().ok().map(|planes| {
-                    let mapped = planes
-                        .iter()
-                        .map(|p| comm::ExpertPlane {
-                            ptr: p.ptr,
-                            slot_bytes: p.slot_bytes,
-                        })
-                        .collect();
-                    (layer, mapped)
-                })
-            })
-            .collect()
-    }
-
-    /// Executes a cross-process GPU [`comm::RebalancePlan`] over `exchanger`
-    /// (`CudaIpc` or `Nccl` P2P send/recv), synchronizes `stream` once all P2P
-    /// copies land, and rewrites each moved layer's placement table in place.
-    pub fn apply_rebalance_over_comm(
-        &mut self,
-        exchanger: &dyn comm::ExpertExchanger,
-        plan: &comm::RebalancePlan,
-        new_tables: &std::collections::BTreeMap<u32, Vec<i32>>,
-        stream: *mut core::ffi::c_void,
-    ) -> Result<()> {
-        exchanger
-            .exchange(plan)
-            .map_err(|e| Fault::program("ep::rebalance_comm", e.to_string()))?;
-        crate::device::ctx::sync(stream)?;
-        for (&layer, table) in new_tables {
-            self.write_table(layer, table)?;
-        }
-        Ok(())
-    }
-
-    /// Rewrites `layer`'s table in place: a captured body reads it where it
-    /// was.
-    pub fn write_table(&mut self, layer: u32, table: &[i32]) -> Result<()> {
-        let layer = (self.layers.get_mut(&layer))
-            .ok_or_else(|| Fault::program("ep::write_table", format!("no layer {layer}")))?;
-        let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-        if bytes.len() != layer.table.bytes() {
-            return Err(Fault::program(
-                "ep::write_table",
-                "a table of another stride than the one laid at load",
-            ));
-        }
-        layer.table.write(0, &bytes)
     }
 
     /// Seats the values of `trace` on this rank's buffers, under the arena

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Lanes of two adapters a load serves, and one of none, in one fire: each
 //! answers what the `backend-cpu` oracle answers it alone. The second adapter
 //! corrects one of the two places the first does.
@@ -53,10 +51,9 @@ fn a_served_adapter_corrects_its_lanes_experts() {
 }
 
 fn lanes_of(model: &str, sites: [&str; 2], rank: u32, brought: bool) {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let deploy = poem::star::Deploy {
         layers: Some(2),
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
@@ -127,7 +124,20 @@ fn lanes_of(model: &str, sites: [&str; 2], rank: u32, brought: bool) {
     .boot(&fixture)
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
     // (as a server's load is: what its walk doesn't build is refused)
-    .and_then(|mut shell| shell.warm_pipelines().map(|_| shell))
+    .and_then(|mut shell| {
+        let budget = shell.budget();
+        let steps = engine::StepShapes::of(
+            &engine::StepRules::runtime(),
+            &engine::StepFacts::of(
+                &shell.pool_chunk_facts(),
+                budget.max_lanes,
+                budget.max_tokens,
+                u32::try_from(poem_compiler::arena::readouts_ceiling(budget)).expect("readouts"),
+                engine::Attachments::default(),
+            ),
+        );
+        shell.warm_pipelines_over(&steps).map(|_| shell)
+    })
     .and_then(|shell| shell.seal_pipelines().map(|()| shell))
     .expect("the load serves them");
     let lanes: Vec<_> = (prompts.iter().zip(of).enumerate())

@@ -21,7 +21,7 @@
 //! grid ([`Constants::with_few_rows`], [`Constants::matmul_compute_ns`]).
 //! A dispatch of `W` workgroups fills the device's `S =
 //! workgroups_per_core · cores` slots only in part where `W < S`: its
-//! compute takes `work / rate · max(1, S / W)` ([`Constants::wave_ns`]),
+//! compute takes `work / rate · max(1, S / W)` ([`wave`]),
 //! the one wave-fill rule every choice reads. A matmul on the vendor
 //! library's algorithm, where the library states the waves its algorithm
 //! fills at the shape, is priced by those waves rounded up to whole ones
@@ -184,7 +184,7 @@ impl Constants {
 
     /// These constants with the backend's few-rows kernel: its `grid` over
     /// `cores` compute units, at `few_row_tflops` under the wave rule
-    /// ([`Constants::wave_ns`]); the key where the profile states either
+    /// ([`wave`]); the key where the profile states either
     /// rate it reads.
     pub fn with_few_rows(self, grid: FewRowGrid, cores: u32) -> Result<Constants, &'static str> {
         let rate = self.few_row_rate()?;
@@ -227,7 +227,7 @@ impl Constants {
     /// The compute of a matmul of `m x n x k` taking `flops` (its rows
     /// padded to its tile), in ns: on the backend's few-rows kernel where
     /// it serves the shape, `flops` at `few_row_tflops` under the wave rule
-    /// over its grid ([`Constants::wave_ns`]); else on the curve's kernel
+    /// over its grid ([`wave`]); else on the curve's kernel
     /// ([`Constants::gemm_compute_ns`]).
     #[must_use]
     pub fn matmul_compute_ns(&self, m: u32, n: u32, k: u32, flops: f64) -> f64 {
@@ -299,14 +299,6 @@ impl Constants {
         profile::curves::interpolate(&self.attn_by_keys, f64::from(keys)).unwrap_or(f64::INFINITY)
     }
 
-    /// A dispatch's cost: its launch and the longer of `flops` over `rate`
-    /// and `bytes` over the bandwidth.
-    #[must_use]
-    pub fn dispatch_ns(&self, flops: f64, rate: f64, bytes: f64) -> f64 {
-        let over = |work: f64, rate: f64| if work > 0.0 { work / rate } else { 0.0 };
-        self.launch_ns + over(flops, rate).max(over(bytes, self.bytes_per_ns))
-    }
-
     /// The few-row matmul's rate (`few_row_tflops`) in flops a ns, or its
     /// key where the profile states none.
     pub fn few_row_rate(&self) -> Result<f64, &'static str> {
@@ -320,42 +312,11 @@ impl Constants {
         let per = self.workgroups_per_core.ok_or("workgroups_per_core")?;
         Ok(per * f64::from(cores.max(1)))
     }
-
-    /// The compute of `work` at `rate` (work a ns, the kernel's full rate)
-    /// as a dispatch of `workgroups` over `cores` units runs it: `work /
-    /// rate · max(1, S / workgroups)`, `S` the device's
-    /// [`Constants::full_rate_workgroups`]. The one wave-fill rule every
-    /// choice between kernels reads.
-    pub fn wave_ns(
-        &self,
-        work: f64,
-        rate: f64,
-        workgroups: u32,
-        cores: u32,
-    ) -> Result<f64, &'static str> {
-        Ok(wave(
-            work,
-            rate,
-            workgroups,
-            self.full_rate_workgroups(cores)?,
-        ))
-    }
-
-    /// A matmul of `m x n x k` reading `bytes` (its weight plane).
-    #[must_use]
-    pub fn gemm_ns(&self, m: u32, n: u32, k: u32, bytes: f64) -> f64 {
-        let read = if bytes > 0.0 {
-            bytes / self.bytes_per_ns
-        } else {
-            0.0
-        };
-        self.launch_ns + self.gemm_compute_ns(m, n, k).max(read)
-    }
 }
 
 /// `work` at `rate` as a dispatch of `workgroups` runs it on a device
 /// needing `full` at once for its full rate: `work / rate · max(1, full /
-/// workgroups)` ([`Constants::wave_ns`]).
+/// workgroups)` ([`wave`]).
 fn wave(work: f64, rate: f64, workgroups: u32, full: f64) -> f64 {
     let fill = (full / f64::from(workgroups.max(1))).max(1.0);
     if work > 0.0 { work / rate * fill } else { 0.0 }
@@ -367,64 +328,12 @@ fn wave(work: f64, rate: f64, workgroups: u32, full: f64) -> f64 {
 /// A dispatch short of a wave leaves the rest of the device idle (`1 /
 /// waves`); one a tile past whole waves runs the last wave nearly empty.
 /// 1 at whole waves, and where `waves` is nothing. Only stated waves are
-/// rounded: [`Constants::wave_ns`]'s `S` is a knee, not a residency.
+/// rounded: [`wave`]'s `S` is a knee, not a residency.
 #[must_use]
 pub fn wave_fill(waves: f64) -> f64 {
     if waves.is_finite() && waves > 0.0 {
         waves.ceil().max(1.0) / waves
     } else {
         1.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn curve(scale: f64) -> Vec<(u32, f64)> {
-        // 80 TFLOP/s at 256 rows rising to 200 at 4096 and flat past.
-        [
-            (256, 80_000.0),
-            (512, 120_000.0),
-            (1024, 160_000.0),
-            (2048, 192_000.0),
-            (4096, 200_000.0),
-            (8192, 202_000.0),
-        ]
-        .iter()
-        .map(|&(m, r)| (m, r * scale))
-        .collect()
-    }
-
-    fn constants() -> Constants {
-        Constants {
-            launch_ns: 900.0,
-            gemm_by_rows: vec![(1024, curve(0.5)), (4096, curve(1.0))],
-            attn_by_keys: vec![(512, 50_000.0), (8192, 400_000.0)],
-            bytes_per_ns: 700.0,
-            elementwise_bytes_per_ns: 400.0,
-            scan_elements_per_ns: 2_000.0,
-            few_row_flops_per_ns: Some(4_000.0),
-            workgroups_per_core: Some(3.3),
-            row_tile: Arc::new(|_, _, _| 1),
-            few_rows: None,
-            gemm_waves: None,
-            gemm_full_by_rows: None,
-        }
-    }
-
-    #[test]
-    fn a_dispatch_is_its_launch_and_the_longer_of_compute_and_traffic() {
-        let c = constants();
-        let plane = 2.0 * 4096.0 * 4096.0;
-        // A decode row: the 32 MiB read binds.
-        assert_eq!(c.gemm_ns(1, 4096, 4096, plane), 900.0 + plane / 700.0);
-        // 8192 rows: the compute binds, at the curve's 8192.
-        let flops = 2.0 * 8192.0 * 4096.0 * 4096.0;
-        assert_eq!(
-            c.gemm_ns(8192, 4096, 4096, plane),
-            900.0 + flops / 202_000.0
-        );
-        assert_eq!(c.dispatch_ns(0.0, 1.0, 0.0), 900.0);
     }
 }

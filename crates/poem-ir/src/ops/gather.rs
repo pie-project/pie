@@ -20,7 +20,6 @@ pub enum Gather {
         weights: Option<ValueId>,
         #[input]
         table: ValueId,
-        #[serde(default)]
         #[input]
         scales: Option<ValueId>,
         vocab: u32,

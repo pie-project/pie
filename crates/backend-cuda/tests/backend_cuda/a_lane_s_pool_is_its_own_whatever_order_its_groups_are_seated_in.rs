@@ -6,61 +6,51 @@
 //! lane's seat, and the other lane may be another request's. Each fire answers what the same lanes, the same rows at the
 //! same seats, answer with their groups in seat order, bit for bit.
 
+use crate::common::Weights;
 use backend_cuda::{Lane, Seated};
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, Pooling, Request, StateRows, Value, fact, ops,
-    trace_hybrid,
-};
+use poem::{Dtype, Input, Pooling, Request, Value, fact, ops};
 use poem_ir::InputAxis;
 
 use crate::common::miniature;
-use crate::common_dit::{LaneHandles, Rig, WIDTH, Weights, attach, lane};
+use crate::common_dit::{LaneHandles, Rig, WIDTH, attach, lane};
 
 /// A text row adds its lane's mean; an image row doubles, or trebles where
 /// its lane is `given` its positions.
-struct Pooled;
-
-impl ForwardHybrid for Pooled {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
-    fn forward(&self, inputs: Input) {
-        inputs
-            .recorder()
-            .declare_switch("stream", &["text", "image"]);
-        inputs
-            .recorder()
-            .declare_switch("positions", &["computed", "given"]);
-        let given = fact::switch_is("positions", "given");
-        let text = fact::switch_is("stream", "text");
-        let txt = inputs.on(text.clone());
-        let x = inputs.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
-        let x_txt = x.on(text.clone());
-        let pooled = ops::gather::segment_pool(
-            &ops::gather::pack_rows(&x_txt, &txt.row_permutation()),
-            &txt.lane_indptr(),
-            Pooling::Mean,
-        );
-        let lanes = inputs.request_of_token().on(text.clone());
-        let added = ops::elemwise::add(
-            &ops::elemwise::cast(&x_txt, Dtype::F32),
-            &ops::gather::gather_rows(&pooled, &lanes),
-        );
-        let x_img = x.on(!text);
-        let out = Value::merge(vec![
-            ops::elemwise::cast(&added, Dtype::Bf16),
-            {
-                let x = x_img.on(!given.clone());
-                ops::elemwise::add(&x, &x)
-            },
-            {
-                let x = x_img.on(given);
-                ops::elemwise::add(&ops::elemwise::add(&x, &x), &x)
-            },
-        ]);
-        poem::output("velocity", &out, None);
-    }
+fn pooled(inputs: Input) {
+    inputs
+        .recorder()
+        .declare_switch("stream", &["text", "image"]);
+    inputs
+        .recorder()
+        .declare_switch("positions", &["computed", "given"]);
+    let given = fact::switch_is("positions", "given");
+    let text = fact::switch_is("stream", "text");
+    let txt = inputs.on(text.clone());
+    let x = inputs.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
+    let x_txt = x.on(text.clone());
+    let pooled = ops::gather::segment_pool(
+        &ops::gather::pack_rows(&x_txt, &txt.row_permutation()),
+        &txt.lane_indptr(),
+        Pooling::Mean,
+    );
+    let lanes = inputs.request_of_token().on(text.clone());
+    let added = ops::elemwise::add(
+        &ops::elemwise::cast(&x_txt, Dtype::F32),
+        &ops::gather::gather_rows(&pooled, &lanes),
+    );
+    let x_img = x.on(!text);
+    let out = Value::merge(vec![
+        ops::elemwise::cast(&added, Dtype::Bf16),
+        {
+            let x = x_img.on(!given.clone());
+            ops::elemwise::add(&x, &x)
+        },
+        {
+            let x = x_img.on(given);
+            ops::elemwise::add(&ops::elemwise::add(&x, &x), &x)
+        },
+    ]);
+    poem::output("velocity", &out, None);
 }
 
 /// `lane` of `[stream, positions]`.
@@ -92,7 +82,7 @@ fn a_lane_s_pool_is_its_own_whatever_order_its_groups_are_seated_in() {
     if !crate::common::require_device() {
         return;
     }
-    let plan = trace_hybrid("pooled", &Pooled, Platform::Cuda);
+    let plan = crate::common::recorded("pooled", pooled);
     let weights = Weights::random(&plan, 7);
     let mut rig = Rig::load_plan(plan, &weights, 32, vec![32]);
     // Four text lanes and two image lanes, their rows and values their own.

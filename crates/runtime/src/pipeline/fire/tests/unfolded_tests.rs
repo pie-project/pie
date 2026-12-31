@@ -103,14 +103,13 @@ pub(super) fn pool_stating(
         ring_grows: false,
         ..ChunkFacts::default()
     };
-    let pool = crate::store::shared::SharedPool::new(&facts, 1024).unwrap();
+    let pool = crate::store::shared::SharedPool::new(&facts).unwrap();
     let model = crate::store::registry::register_model_with_chunks(
         16,
         &[crate::store::registry::EngineStores {
             pools: crate::store::chunks::StorePools::of(&facts).unwrap(),
             max_context: 1024,
             shared: Some(Arc::new(Mutex::new(pool))),
-            tiers: crate::store::shared::Tiers::default(),
         }],
     );
     (model, crate::store::registry::get(model, 0))

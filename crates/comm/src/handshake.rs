@@ -19,8 +19,7 @@ pub struct CommHandshake {
     pub comm: CommId,
     pub rank: u32,
     pub world_size: u32,
-    /// Pre-shared secret presented when `CommAuth::SharedSecret` is enabled, or
-    /// peer certificate fingerprint when `CommAuth::Mtls` is enabled.
+    /// Pre-shared secret presented when `CommAuth::SharedSecret` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
 }
@@ -82,17 +81,9 @@ impl HandshakePolicy {
         self.expected_secret = Some(secret.into());
         self
     }
-
-    #[must_use]
-    pub fn with_mtls(mut self, cert_fingerprint: impl Into<String>) -> Self {
-        self.auth = CommAuth::Mtls {
-            cert_fingerprint: cert_fingerprint.into(),
-        };
-        self
-    }
 }
 
-/// Constant-time byte comparison for shared secrets and certificate fingerprints.
+/// Constant-time byte comparison for shared secrets.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -163,21 +154,6 @@ pub fn verify_handshake(policy: &HandshakePolicy, peer: &CommHandshake) -> CommR
             if !constant_time_eq(expected.as_bytes(), presented.as_bytes()) {
                 return Err(CommError::Auth(format!(
                     "peer rank {} presented invalid SharedSecret for `{token_id}`",
-                    peer.rank
-                )));
-            }
-            Ok(())
-        }
-        CommAuth::Mtls { cert_fingerprint } => {
-            let presented = peer.credential.as_deref().ok_or_else(|| {
-                CommError::Auth(format!(
-                    "peer rank {} omitted required mTLS certificate fingerprint",
-                    peer.rank
-                ))
-            })?;
-            if !constant_time_eq(cert_fingerprint.as_bytes(), presented.as_bytes()) {
-                return Err(CommError::Auth(format!(
-                    "peer rank {} mTLS certificate fingerprint mismatch",
                     peer.rank
                 )));
             }

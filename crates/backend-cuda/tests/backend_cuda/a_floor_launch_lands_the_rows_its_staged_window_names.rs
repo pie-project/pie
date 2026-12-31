@@ -9,6 +9,7 @@
 //! product, and a floor kernel blind to the window scaled the plane's first
 //! rows instead, leaving the decoding lane's row stale.
 
+use crate::common::{f32_bytes, f32s};
 use backend_cuda::floor::{Staged, dispatch_binary, dispatch_cast};
 use backend_cuda::kernels_cuda::Tensor;
 use poem::Dtype;
@@ -18,18 +19,6 @@ const RUNG: u32 = 4;
 const HEADS: usize = 4;
 const HEAD: usize = 8;
 const WIDTH: usize = HEADS * HEAD;
-
-fn bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn floats(raw: &[u8]) -> Vec<f32> {
-    raw.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect()
-}
 
 #[test]
 fn a_floor_launch_lands_the_rows_its_staged_window_names() {
@@ -45,8 +34,8 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     let mut d_y = backend_cuda::device::Buffer::zeroed(PLANE * HEADS * 4).expect("y");
     let mut d_z = backend_cuda::device::Buffer::zeroed(PLANE * WIDTH * 4).expect("z");
     let mut d_win = backend_cuda::device::Buffer::zeroed(16).expect("win");
-    d_x.write(0, &bytes(&x)).expect("upload x");
-    d_y.write(0, &bytes(&y)).expect("upload y");
+    d_x.write(0, &f32_bytes(&x)).expect("upload x");
+    d_y.write(0, &f32_bytes(&y)).expect("upload y");
     let stage = |d_win: &mut backend_cuda::device::Buffer, rows: u32, offset: u32| {
         let words = [rows, offset, 1, 1];
         let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -92,14 +81,14 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     // A decoding lane's one row beside eight of a prompt's, then two rows
     // from row 5: the same recording, the window moved.
     for (rows, offset) in [(1u32, 8u32), (2, 5)] {
-        d_z.write(0, &bytes(&[poison; PLANE * WIDTH]))
+        d_z.write(0, &f32_bytes(&[poison; PLANE * WIDTH]))
             .expect("poison z");
         stage(&mut d_win, rows, offset);
         exec.launch(device.stream()).expect("replay");
         device.synchronize().expect("sync replay");
         let mut raw = vec![0u8; PLANE * WIDTH * 4];
         d_z.read(0, &mut raw).expect("read z");
-        let z = floats(&raw);
+        let z = f32s(&raw);
         let live = offset as usize..(offset + rows) as usize;
         for r in 0..PLANE {
             for c in 0..WIDTH {
@@ -129,7 +118,7 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     // A head's scale every row reads (one row, no window of its own) is
     // read at its own row while the product's rows follow the window.
     let shared = Tensor::new(d_y.ptr(), 1, HEADS as u32, Dtype::F32);
-    d_z.write(0, &bytes(&[poison; PLANE * WIDTH]))
+    d_z.write(0, &f32_bytes(&[poison; PLANE * WIDTH]))
         .expect("poison z");
     stage(&mut d_win, 1, 9);
     dispatch_binary(
@@ -149,7 +138,7 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     device.synchronize().expect("sync shared");
     let mut raw = vec![0u8; PLANE * WIDTH * 4];
     d_z.read(0, &mut raw).expect("read z");
-    let z = floats(&raw);
+    let z = f32s(&raw);
     for c in 0..WIDTH {
         assert_eq!(z[9 * WIDTH + c], x[9 * WIDTH + c] * y[c / HEAD]);
     }
@@ -164,9 +153,9 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     // its rows cast back to the window's.
     let mut d_s = backend_cuda::device::Buffer::zeroed(RUNG as usize * WIDTH * 4).expect("s");
     let st = Tensor::new(d_s.ptr(), RUNG, WIDTH as u32, Dtype::F32);
-    d_s.write(0, &bytes(&[poison; RUNG as usize * WIDTH]))
+    d_s.write(0, &f32_bytes(&[poison; RUNG as usize * WIDTH]))
         .expect("poison s");
-    d_z.write(0, &bytes(&[poison; PLANE * WIDTH]))
+    d_z.write(0, &f32_bytes(&[poison; PLANE * WIDTH]))
         .expect("poison z");
     stage(&mut d_win, 2, 10);
     dispatch_cast(
@@ -192,10 +181,10 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     device.synchronize().expect("sync casts");
     let mut raw = vec![0u8; RUNG as usize * WIDTH * 4];
     d_s.read(0, &mut raw).expect("read s");
-    let s = floats(&raw);
+    let s = f32s(&raw);
     let mut raw = vec![0u8; PLANE * WIDTH * 4];
     d_z.read(0, &mut raw).expect("read z");
-    let z = floats(&raw);
+    let z = f32s(&raw);
     for (k, r) in [10usize, 11].into_iter().enumerate() {
         for c in 0..WIDTH {
             assert_eq!(

@@ -106,8 +106,7 @@ impl ResidencyPlanner {
         // Its first fire since a restore or a bind's serve ends what held
         // waiters behind it (a victim's restore held for the head it was
         // evicted for, the next bind-suspended restore): they plan now, not
-        // when this fire lands, and not never where its landing is quiet
-        // ([`Self::head_refused_on_room_unmoved`]).
+        // when this fire lands.
         if eligible
             && self
                 .returns
@@ -129,6 +128,7 @@ impl ResidencyPlanner {
             inner.last_landing = Some(crate::rt::Instant::now());
             if let Some(proc) = inner.procs.get_mut(&pid) {
                 proc.fires = proc.fires.saturating_sub(1);
+                proc.stepped = true;
                 proc.fired_at = crate::rt::Instant::now();
                 proc.fire_lapsed = false;
             }
@@ -137,15 +137,8 @@ impl ResidencyPlanner {
             .fires_landed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // After the count drops: a poke read before it would see the fire
-        // still in flight and wait on a settling that has passed. A head
-        // refused on room that has not moved since is not planned again
-        // for it: fire landings would re-plan such a head at hundreds a
-        // second.
-        if self.head_refused_on_room_unmoved() {
-            self.pages_freed_quietly();
-        } else {
-            self.pages_freed();
-        }
+        // still in flight and wait on a settling that has passed.
+        self.pages_freed();
     }
 
     /// A parked process whose fires have stood unsettled past
@@ -288,11 +281,7 @@ impl ResidencyPlanner {
     /// Whether one gave way or failed.
     pub(super) fn take_back_a_held_fire(self: &Arc<Self>) -> bool {
         let quiet = self.with_inner(|inner| inner.only_held_fires_move());
-        let landed = self
-            .stats
-            .fires_landed
-            .load(std::sync::atomic::Ordering::Acquire);
-        let tried = {
+        {
             let mut took = self.took_back.lock();
             if !quiet {
                 took.quiet_since = None;
@@ -302,43 +291,69 @@ impl ResidencyPlanner {
             if now - *took.quiet_since.get_or_insert(now) < HELD_WHILE {
                 return false;
             }
+        }
+        self.give_way(None) || self.fail_a_held_fire()
+    }
+
+    /// One whose fires are held for room gives way, for `head`'s sake or
+    /// else as [`Inner::held_fire_to_take_back`] reads it: its fires taken
+    /// back and it evicted. None twice before a fire lands. Whether one did, or
+    /// moves already: restores refused at once each ask, and one shortage is
+    /// one's to give way to.
+    pub(super) fn give_way(self: &Arc<Self>, head: Option<ProcessId>) -> bool {
+        let mut full = {
+            let mut took = self.took_back.lock();
+            // (read under the lock: an older count would forget who gave way)
+            let landed = self
+                .stats
+                .fires_landed
+                .load(std::sync::atomic::Ordering::Acquire);
             if took.landed != landed {
                 (took.landed, took.gave_way) = (landed, HashSet::new());
             }
             took.gave_way.clone()
         };
-        let picked = {
-            // Its move is read against the tiers below outside the book.
-            let mut full = tried;
-            loop {
-                let picked = self.with_inner(|inner| inner.held_fire_to_take_back(&full));
-                let Some((pid, head)) = picked else {
-                    break None;
-                };
-                let (fits, _, expected) = self.victim_room(pid);
-                if fits {
-                    break Some((pid, head, expected));
-                }
-                full.insert(pid);
+        // Its move is read against the tiers below outside the book.
+        let (pid, head, expected) = loop {
+            let picked = self.with_inner(|inner| inner.held_fire_to_take_back(head, &full));
+            let Some((pid, head)) = picked else {
+                return false;
+            };
+            let (fits, _, expected) = self.victim_room(pid);
+            if fits {
+                break (pid, head, expected);
             }
+            full.insert(pid);
         };
-        let Some((pid, head, expected)) = picked else {
-            return self.fail_a_held_fire();
-        };
-        {
-            let mut took = self.took_back.lock();
-            took.gave_way.insert(pid);
-            took.quiet_since = None;
-        }
         let wake = self.with_inner(|inner| {
+            // Looked at again: it was picked under a lock let go since.
+            let stands = inner.procs.get(&pid).is_some_and(|proc| {
+                proc.state == super::proc::Residency::Resident && proc.room_held > 0
+            });
+            if !inner.evicting.is_empty() || inner.killing.contains(&pid) || !stands {
+                return None;
+            }
             let wake = inner.begin_eviction(pid, expected);
             if let Some(proc) = inner.procs.get_mut(&pid) {
                 proc.gives_held_back = true;
                 proc.evicted_for = Some(head);
                 proc.evicted_queued = false;
             }
-            wake
+            // One made way for is held for no one: put out earlier for the
+            // one that goes now, each would stay out for the other.
+            if let Some(proc) = inner.procs.get_mut(&head) {
+                proc.evicted_for = None;
+            }
+            Some(wake)
         });
+        let Some(wake) = wake else {
+            return true;
+        };
+        {
+            let mut took = self.took_back.lock();
+            took.gave_way.insert(pid);
+            took.quiet_since = None;
+        }
         tracing::info!(
             %pid,
             %head,
@@ -407,7 +422,6 @@ impl ResidencyPlanner {
                 held: self.device_pages_held(pid),
                 device: self.port.device_stats(),
                 host: self.port.host_stats(),
-                disk: self.port.disk_stats(),
             },
         };
         if !self.end_process(pid, error, None) {

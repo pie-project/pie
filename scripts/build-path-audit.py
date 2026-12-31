@@ -15,6 +15,9 @@ names its checkout on purpose (`crates/daemon/src/paths.rs`).
 writes those paths (a panic's file) as `/pie`, `/target` and `/cargo`. It adds
 to a target's own flags, which `RUSTFLAGS` would replace. An `env!` of a path
 it leaves as it is, so the search still has something to find.
+`--rustflags` prints the same for `RUSTFLAGS`, which a build by maturin takes:
+on macOS it sets flags of its own in the environment, which cargo reads in
+place of the setting's and maturin adds to those it finds.
 """
 
 from __future__ import annotations
@@ -79,9 +82,10 @@ def build_paths() -> list[tuple[Path, str]]:
 
 
 def main(artifacts: list[str]) -> int:
-    if artifacts == ["--cargo-config"]:
+    if artifacts in (["--cargo-config"], ["--rustflags"]):
         flags = [f"--remap-path-prefix={path}={name}" for path, name in build_paths()]
-        print(f"target.'cfg(all())'.rustflags={json.dumps(flags)}")
+        config = f"target.'cfg(all())'.rustflags={json.dumps(flags)}"
+        print(config if artifacts == ["--cargo-config"] else " ".join(flags))
         return 0
     if not artifacts:
         print(__doc__, file=sys.stderr)

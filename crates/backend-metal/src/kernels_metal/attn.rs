@@ -1,7 +1,6 @@
 pub mod arbiter;
 pub mod channel;
 pub mod dense;
-pub mod kv_codec;
 pub mod merge;
 pub mod q8;
 pub mod ragged;
@@ -1312,7 +1311,7 @@ fn append_paged(
                         format!(
                             "the packed KV codec has no write shader stamped at head width \
                              {other}; it packs whole {:?}-element heads",
-                            crate::kernels_metal::attn::kv_codec::BLOCKS
+                            [128, 256]
                         ),
                     ));
                 }
@@ -2811,23 +2810,6 @@ pub mod index {
     /// The widest index key, `kTileMaxDim` of `index.metal`.
     const MAX_INDEX_DIM: u32 = 128;
 
-    /// The KV cells a selection of block ids names, in file order: every complete
-    /// block's `ratio` cells, then the open block that runs to `q_pos`.
-    #[must_use]
-    pub fn selected_block_cells(selection: &[i32], ratio: i32, q_pos: i32) -> Vec<i32> {
-        let j_end = q_pos + 1;
-        let nblocks = if ratio > 0 { j_end / ratio } else { 0 };
-        let mut cells = Vec::new();
-        for &c in selection {
-            if c < 0 || c >= nblocks {
-                continue;
-            }
-            cells.extend((0..ratio).map(|i| c * ratio + i));
-        }
-        cells.extend(nblocks * ratio..j_end);
-        cells
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2875,10 +2857,6 @@ pub mod index {
             topk_takes_a_ranking_with_no_weighting_vector();
             block_mean_refuses_a_zero_block_width();
             block_mean_refuses_an_entry_that_is_not_the_stated_head();
-            a_selection_names_its_blocks_cells_and_then_the_open_block();
-            naming_every_block_is_naming_every_cell();
-            a_block_boundary_query_reads_no_open_block();
-            a_selection_drops_its_sentinels_and_anything_past_the_query();
         }
 
         fn topk_takes_a_ranking_with_no_weighting_vector() {
@@ -2934,43 +2912,6 @@ pub mod index {
             .expect_err("a half-width entry is not the head the mean states");
             assert!(format!("{why}").contains("wide entry"), "{why}");
             assert!(probe.fires().is_empty());
-        }
-
-        fn a_selection_names_its_blocks_cells_and_then_the_open_block() {
-            // q_pos 13 closes three blocks; the open one is [12, 14).
-            assert_eq!(
-                selected_block_cells(&[0, 2, -1, -1], 4, 13),
-                vec![0, 1, 2, 3, 8, 9, 10, 11, 12, 13],
-            );
-        }
-
-        fn naming_every_block_is_naming_every_cell() {
-            // The identity the whole design rests on: below the budget the
-            // selection covers every complete block, and block cells plus the
-            // open block are exactly the causal prefix.
-            for q_pos in 0..40 {
-                let blocks: Vec<i32> = (0..(q_pos + 1) / 4).collect();
-                assert_eq!(
-                    selected_block_cells(&blocks, 4, q_pos),
-                    (0..=q_pos).collect::<Vec<i32>>(),
-                    "q_pos {q_pos}"
-                );
-            }
-        }
-
-        fn a_block_boundary_query_reads_no_open_block() {
-            // q_pos 11 closes block 2, so the query's own token competes in the
-            // ranking like any other and the open block is empty.
-            assert_eq!(selected_block_cells(&[2], 4, 11), vec![8, 9, 10, 11]);
-            assert_eq!(selected_block_cells(&[], 4, 11), Vec::<i32>::new());
-        }
-
-        fn a_selection_drops_its_sentinels_and_anything_past_the_query() {
-            // -1 pads and a block the query cannot see yet are both dropped, and
-            // what survives is strictly ascending and duplicate-free.
-            let cells = selected_block_cells(&[-1, 0, 9, -1], 4, 13);
-            assert_eq!(cells, vec![0, 1, 2, 3, 12, 13]);
-            assert!(cells.windows(2).all(|w| w[0] < w[1]));
         }
 
         fn kv_append_refuses_a_pool_that_is_not_one_row_per_token() {

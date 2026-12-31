@@ -362,16 +362,6 @@ impl Artifact {
         Ok(parts)
     }
 
-    pub fn verify_all(&self) -> Result<(), Error> {
-        let sequence = self.sequence();
-        self.verify(&sequence)?;
-        for name in &sequence {
-            let tensor = self.source.tensor(name).map_err(Error::from)?;
-            tensor.verify().map_err(Error::from)?;
-        }
-        Ok(())
-    }
-
     /// Checks the blocks of `work`, by as many threads as there are runs of
     /// [`crate::BLOCK_BYTES`] in it, up to [`READERS`].
     #[allow(

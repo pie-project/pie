@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `gather.segment_pool`'s kernel (`kernels/metal/gather/rows.metal`)
 //! against the host reference: each lane's rows pooled to one f32 row, its
 //! first, its last or their mean, zeros for a lane of none, over bf16 and
@@ -29,11 +27,10 @@ fn reference(x: &[f32], at: usize, rows: usize, pooling: Pooling) -> Vec<f32> {
 
 #[test]
 fn a_segment_pool_answers_the_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let mut keep = Vec::new();

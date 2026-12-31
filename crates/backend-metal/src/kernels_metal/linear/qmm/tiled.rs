@@ -99,7 +99,7 @@ pub fn splitk_point(
 ) -> Result<&'static str, Error> {
     check(op, &GROUPS, group, "group size")?;
     check(op, &[4, 8], bits, "split-K bit width")?;
-    check(op, &ROW_TILES, bm, "row tile")?;
+    check(op, &BM_RUNGS[..1], bm, "split-K row tile")?;
     Ok(symbol(&format!(
         "affine_qmm_t_splitk_f32_bfloat16_gs_{group}_b_{bits}_bm_{bm}_bn_{SPLITK_BN}"
     )))
@@ -192,16 +192,11 @@ pub fn bn_unsplit(out_width: i32, row_tiles: i32, crossover_tg: i32) -> Option<i
     Some(BN_RUNGS[0])
 }
 
-pub fn precast_point(
-    op: &'static str,
-    form: &str,
-    bm: i32,
-    bn: i32,
-) -> Result<&'static str, Error> {
+pub fn precast_point(op: &'static str, bm: i32, bn: i32) -> Result<&'static str, Error> {
     check(op, &ROW_TILES, bm, "row tile")?;
-    check(op, &TILES, bn, "column tile")?;
+    check(op, &BN_RUNGS[..2], bn, "column tile")?;
     Ok(symbol(&format!(
-        "affine_qmm_t{form}_fp16_precast_bfloat16_gs_64_b_4_bm_{bm}_bn_{bn}"
+        "affine_qmm_t_fp16_precast_bfloat16_gs_64_b_4_bm_{bm}_bn_{bn}"
     )))
 }
 
@@ -398,7 +393,7 @@ pub(super) fn fire(
             gemm.push(ld.arg());
             return ctx
                 .fire(
-                    Fire::at(QMM_FILE, precast_point(op, "", bm, bn)?).apply(Grid::of(
+                    Fire::at(QMM_FILE, precast_point(op, bm, bn)?).apply(Grid::of(
                         qmm_grid(op, cols, bn, padded, bm, 1)?,
                         qmm_group(bm),
                     )),
@@ -530,18 +525,14 @@ mod tests {
 
     fn the_precast_points_are_stamped_at_g64_b4_alone() {
         assert_eq!(
-            precast_point("t", "", 32, 32).unwrap(),
+            precast_point("t", 32, 32).unwrap(),
             "affine_qmm_t_fp16_precast_bfloat16_gs_64_b_4_bm_32_bn_32"
         );
+        assert!(precast_point("t", 128, 32).is_err());
         assert_eq!(
-            precast_point("t", "_bias", 16, 64).unwrap(),
-            "affine_qmm_t_bias_fp16_precast_bfloat16_gs_64_b_4_bm_16_bn_64"
-        );
-        assert!(precast_point("t", "", 128, 32).is_err());
-        assert_eq!(
-            precast_point("t", "", 8, 16).unwrap(),
+            precast_point("t", 8, 16).unwrap(),
             "affine_qmm_t_fp16_precast_bfloat16_gs_64_b_4_bm_8_bn_16"
         );
-        assert!(precast_point("t", "", 16, 8).is_err());
+        assert!(precast_point("t", 16, 8).is_err());
     }
 }

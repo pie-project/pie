@@ -8,4 +8,7 @@ resolver = "2"
 members = ["apertus", "asr", "chatml", "compat", "deepseek", "embed", "english", "ergo", "florence", "gemma", "glm", "harmony", "hunyuan", "inkling", "inst", "intellect", "invoke", "kana", "kimi", "latent", "lfm", "llama", "marked", "mimo", "minimax", "muse", "nemotron", "pinyin", "qwen4", "realtime", "seq2seq", "tts", "turns", "zonos"]
 
 [profile.release]
+opt-level = "s"
 lto = true
+codegen-units = 1
+strip = true

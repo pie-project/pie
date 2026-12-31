@@ -7,7 +7,7 @@ use backend_gpu::store::Pools;
 use backend_gpu::store::layout::INSTANCE;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::program::{
-    BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, Rebind, RingFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, RingFacts,
 };
 #[cfg(feature = "vulkan")]
 use eta_exec::StepOutcome;
@@ -34,16 +34,6 @@ struct Instance {
     /// (`engine::InstanceBinding::pair_generation`).
     #[cfg(feature = "vulkan")]
     pair_generation: u64,
-    /// Its process parked (`engine::Rebind::Parked`): its slots are
-    /// another owner's until a rebind names where it lies, so nothing of
-    /// it is repointed, claimed or fired meanwhile.
-    #[cfg(feature = "vulkan")]
-    parked: bool,
-    /// Its park kept its tables in place (`Rebind::Parked { kept }`): they
-    /// stay claimed, and an evacuation moves their claim as a bound
-    /// instance's.
-    #[cfg(feature = "vulkan")]
-    kept: bool,
 
     /// The channels whose device cells this instance holds itself (none
     /// registered covers them), in its `ring_slots`.
@@ -61,16 +51,6 @@ struct Instance {
 }
 
 use backend_gpu::serve::InputCell;
-
-/// A fire naming an instance whose process parked, before a rebind named
-/// where it lies (`engine::Rebind::Parked`): the runtime's ordering broke.
-#[cfg(feature = "vulkan")]
-fn parked_fire(instance: InstanceId) -> Refusal {
-    Refusal::Program(format!(
-        "instance {instance} is fired while parked: its slots are another owner's until a \
-         rebind names where it lies"
-    ))
-}
 
 /// One attachment's pass the step's deferred frame carries.
 #[cfg(feature = "vulkan")]
@@ -405,10 +385,6 @@ impl Plane {
                 session,
                 #[cfg(feature = "vulkan")]
                 pair_generation: binding.pair_generation,
-                #[cfg(feature = "vulkan")]
-                parked: false,
-                #[cfg(feature = "vulkan")]
-                kept: false,
                 own_cells,
                 beam,
                 landing: Arc::clone(&self.landing),
@@ -419,7 +395,6 @@ impl Plane {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 
@@ -440,11 +415,8 @@ impl Plane {
         // back to the runtime.
         #[cfg(feature = "vulkan")]
         {
-            // A parked one left its taking at its park.
-            if !seat.parked {
-                self.takings
-                    .give(seat.session.pair_place(), seat.pair_generation);
-            }
+            self.takings
+                .give(seat.session.pair_place(), seat.pair_generation);
             let mut kept = self.kept.lock().expect("kept cells lock poisoned");
             for channel in &seat.own_cells {
                 kept.remove(channel);
@@ -524,11 +496,7 @@ impl Plane {
     /// has landed, so none reads a set the evacuation's rebind points anew.
     pub fn quiesce(&mut self) -> Result<(), Refusal> {
         #[cfg(feature = "vulkan")]
-        for seat in self
-            .instances
-            .values_mut()
-            .filter(|seat| !seat.parked || seat.kept)
-        {
+        for seat in self.instances.values_mut() {
             seat.session.settle().map_err(Refusal::fault)?;
         }
         Ok(())
@@ -548,27 +516,18 @@ impl Plane {
             let mut sessions = Vec::with_capacity(self.instances.len());
             let mut beams = Vec::new();
             // Every holder's runs where the evacuation leaves them, claimed
-            // in one step before a set is pointed there. A parked instance
-            // that shed its state holds nothing here: repointed and claimed
-            // at its rebind. One whose park kept its tables in place holds
-            // them, where the evacuation moves them.
+            // in one step before a set is pointed there.
             let mut moved: Vec<(engine::guest_claims::Holder, Vec<engine::guest_claims::Run>)> =
                 Vec::new();
-            for (&id, seat) in self
-                .instances
-                .iter_mut()
-                .filter(|(_, seat)| !seat.parked || seat.kept)
-            {
+            for (&id, seat) in &mut self.instances {
                 // Its beam group's state lies at the head of its place:
-                // where the place goes, unless its park gave the place back.
-                if !seat.parked
-                    && let Some(beam) = seat.beam.as_ref()
-                {
+                // where the place goes.
+                if let Some(beam) = seat.beam.as_ref() {
                     let mut beam = beam.clone();
                     beam.rebind(pools).map_err(program)?;
                     beams.push((id, beam));
                 }
-                let session = seat.session.resolve(pools, seat.parked).map_err(program)?;
+                let session = seat.session.resolve(pools).map_err(program)?;
                 moved.push(session.own.clone());
                 // A pair's members each name its runs: claimed once.
                 if let Some(pair) = &session.pair_runs
@@ -624,115 +583,6 @@ impl Plane {
         }
         #[cfg(not(feature = "vulkan"))]
         let Rebound = rebound;
-        Ok(())
-    }
-
-    /// Moves an instance's tables and own cells, or a channel's cell, to
-    /// the slots `rebind` names.
-    pub fn rebind_slots(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        rebind: &Rebind,
-    ) -> Result<(), Refusal> {
-        #[cfg(feature = "vulkan")]
-        {
-            let program = Refusal::fault;
-            match rebind {
-                Rebind::Instance {
-                    id,
-                    instance,
-                    rings,
-                    scratch,
-                    pair,
-                    pair_generation,
-                    ..
-                } => {
-                    let seat = self.instances.get_mut(id).ok_or(Refusal::Closed {
-                        what: "instance",
-                        id: id.0,
-                    })?;
-                    // Its beam group's state moved with its place: the
-                    // runtime copied it to the head of `scratch`.
-                    if let Some(beam) = seat.beam.as_mut() {
-                        beam.retarget(pools, scratch).map_err(program)?;
-                    }
-                    let was = (seat.session.pair_place().clone(), seat.pair_generation);
-                    // The pair's taking it binds on is claimed by the group
-                    // bound on it, this member joining it with its own runs.
-                    let fresh_pair = self.takings.take(pair, *pair_generation);
-                    let group = self
-                        .takings
-                        .group(pair, *pair_generation)
-                        .map(|group| (group, *pair_generation));
-                    if let Err(fault) = seat.session.retarget(pools, instance, scratch, pair, group)
-                    {
-                        self.takings.give(pair, *pair_generation);
-                        return Err(Refusal::fault(fault));
-                    }
-                    // The unpark's room is fresh past its resident state; the pair's is cleared where
-                    // this is the first instance on its new taking.
-                    // A parked one left its taking at its park.
-                    if !seat.parked {
-                        self.takings.give(&was.0, was.1);
-                    }
-                    seat.pair_generation = *pair_generation;
-                    seat.parked = false;
-                    seat.kept = false;
-                    seat.session.clear_moved(fresh_pair).map_err(program)?;
-                    let mut kept = self.kept.lock().expect("kept cells lock poisoned");
-                    for ring in rings {
-                        let channel = seat.ids.get(ring.channel as usize).ok_or_else(|| {
-                            Refusal::Program(format!(
-                                "instance {id} rebinds ring {}, past its channels",
-                                ring.channel
-                            ))
-                        })?;
-                        kept.get_mut(channel)
-                            .ok_or_else(|| {
-                                Refusal::Program(format!(
-                                    "instance {id} holds no device cell for channel {channel}"
-                                ))
-                            })?
-                            .retarget(pools, &ring.slots)
-                            .map_err(program)?;
-                    }
-                }
-                Rebind::Parked { id, kept } => {
-                    let seat = self.instances.get_mut(id).ok_or(Refusal::Closed {
-                        what: "instance",
-                        id: id.0,
-                    })?;
-                    // Said again by a move down of its tables: kept nowhere now.
-                    seat.session.park(*kept).map_err(program)?;
-                    seat.kept = *kept;
-                    if !seat.parked {
-                        // It leaves its pair's taking as it leaves the group.
-                        self.takings
-                            .give(seat.session.pair_place(), seat.pair_generation);
-                        seat.parked = true;
-                    }
-                }
-                Rebind::Channel { id, slots } => {
-                    // The passes reading it land first.
-                    for seat in self.instances.values_mut() {
-                        if seat.ids.contains(id) {
-                            seat.session.settle().map_err(program)?;
-                        }
-                    }
-                    self.kept
-                        .lock()
-                        .expect("kept cells lock poisoned")
-                        .get_mut(id)
-                        .ok_or_else(|| {
-                            Refusal::Program(format!("channel {id} holds no device cell"))
-                        })?
-                        .retarget(pools, slots)
-                        .map_err(program)?;
-                }
-            }
-        }
-        #[cfg(not(feature = "vulkan"))]
-        let _ = (pools, rebind);
         Ok(())
     }
 
@@ -1139,10 +989,6 @@ impl Plane {
             what: "instance",
             id: instance.0,
         })?;
-        #[cfg(feature = "vulkan")]
-        if seat.parked {
-            return Err(parked_fire(instance));
-        }
         if seat.faulted.load(Ordering::Acquire) {
             return Err(Refusal::Program(format!("instance {instance} is poisoned")));
         }
@@ -1276,15 +1122,6 @@ impl Plane {
             widen,
             ..
         } = self;
-        // A pass of a parked instance refuses the whole fire, before any
-        // pass is recorded.
-        if let Some(pass) = passes.iter().find(|pass| {
-            instances
-                .get(&pass.instance)
-                .is_some_and(|seat| seat.parked)
-        }) {
-            return Err(parked_fire(pass.instance));
-        }
         let widen = widen.as_ref().ok_or_else(|| {
             Refusal::Program(
                 "a deferred guest pass has a device half, but the plane built no readout widen"
@@ -1422,8 +1259,7 @@ impl Plane {
         // took for them.
         let instance =
             backend_gpu::guest::state::Placed::at(place.pools, &binding.scratch, layout.instance)
-                .map_err(|why| format!("its state does not lie at {:?}: {why}", binding.scratch))?
-                .keeping(layout.resident);
+                .map_err(|why| format!("its state does not lie at {:?}: {why}", binding.scratch))?;
         let pair = backend_gpu::guest::state::Placed::at(place.pools, &binding.pair, layout.pair)
             .map_err(|why| {
             format!("its pair's state does not lie at {:?}: {why}", binding.pair)
@@ -1524,13 +1360,6 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
             .map_or(0, |library| library.built_serving())
     }
 
-    #[cfg(feature = "vulkan")]
-    fn forget_step(&mut self, call: u32) {
-        if let Some(library) = &self.library {
-            library.forget(call);
-        }
-    }
-
     fn facts(
         &self,
         program: ProgramId,
@@ -1567,14 +1396,6 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
 
     fn install_rebind(&mut self, rebound: Rebound) -> Result<(), Refusal> {
         Plane::install_rebind(self, rebound)
-    }
-
-    fn rebind_slots(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        rebind: &Rebind,
-    ) -> Result<(), Refusal> {
-        Plane::rebind_slots(self, pools, rebind)
     }
 
     fn close_channel(&mut self, id: ChannelId) -> Result<(), Refusal> {

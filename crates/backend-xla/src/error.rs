@@ -446,6 +446,15 @@ impl From<poem_exec::fire::rows::Refused> for Fault {
     }
 }
 
+impl From<poem_exec::adapter::AdapterError> for Fault {
+    fn from(error: poem_exec::adapter::AdapterError) -> Self {
+        Self::Adapter {
+            bank: error.bank,
+            why: error.why,
+        }
+    }
+}
+
 impl From<poem_compiler::Error> for Fault {
     fn from(refusal: poem_compiler::Error) -> Self {
         Self::Bake(refusal)

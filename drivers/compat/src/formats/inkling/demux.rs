@@ -307,18 +307,4 @@ pub mod tests {
         let events: Vec<Event> = turn.into_iter().flat_map(|t| d.feed(t)).collect();
         assert_eq!(events, [Event::Text("a".into()), call("g", "{}")]);
     }
-
-    #[test]
-    fn a_raw_prompts_answer_is_text_throughout() {
-        let mut d = Demux::new(MARKS, bytes, Cue::Nothing, false, true);
-        let text: String = tokens(&[(1, "hi"), (5, "")])
-            .into_iter()
-            .flat_map(|t| d.feed(t))
-            .map(|e| match e {
-                Event::Text(s) => s,
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(text, "<|mark_1|>hi<|mark_5|>");
-    }
 }

@@ -160,6 +160,17 @@ impl<B: GpuApi> Run<'_, B> {
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
+                "fused.mul_scalar" | "fused.silu_scaled" => {
+                    crate::kernels_slang::elemwise::pointwise::stated(
+                        self.ctx,
+                        call.attr(0).as_f32(),
+                        call.symbol == "fused.silu_scaled",
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_out(0)),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
                 "fused.snake" => {
                     self.taken_in_place(call.req_in(0), call.req_out(0))
                         .and_then(|_| {

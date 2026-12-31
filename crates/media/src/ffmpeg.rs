@@ -63,6 +63,7 @@ fn private_dir() -> std::io::Result<PathBuf> {
     use std::hash::{BuildHasher, RandomState};
     let dir =
         std::env::temp_dir().join(format!("pie-clip-{:016x}", RandomState::new().hash_one(0)));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

@@ -564,7 +564,6 @@ fn shapes_of(contract: &checkpoint::contract::ModelContract) -> Vec<(u32, u32)> 
     let mut out: Vec<(u32, u32)> = contract
         .tensors
         .iter()
-        .chain(contract.groups.iter().flat_map(|g| g.tensors.iter()))
         .filter(|t| t.encoding == checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16))
         .filter_map(|t| match t.shape.as_deref() {
             Some(&[n, k]) => Some((u32::try_from(n).ok()?, u32::try_from(k).ok()?)),
@@ -991,6 +990,7 @@ pub(crate) fn at_load(
         }
         chip = chip.with_tuned(tuned);
     } else if !lacking.is_empty() {
+        device.says_compiling();
         let began = std::time::Instant::now();
         tracing::info!(
             "kernel.dense: timing {} of the model's bf16 shapes",

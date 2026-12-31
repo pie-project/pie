@@ -337,7 +337,7 @@ mod tests {
         ),
         (
             "linear/act_quant.cu",
-            &["::pie::linear::quant_act_fp8_per_group"],
+            &["::pie::linear::act_quant_e4m3<0, 128, false>"],
         ),
     ];
 
@@ -414,10 +414,7 @@ mod tests {
             ),
             (
                 "attn/compressed/pool.cu",
-                &[
-                    "::pie::attn::compressed::pool_gather<::pie::bf16>",
-                    "::pie::attn::compressed::pool_lse_paged<false>",
-                ],
+                &["::pie::attn::compressed::pool_lse_paged<false>"],
             ),
             (
                 "attn/compressed/pool_lse_sm80.cu",
@@ -453,7 +450,13 @@ mod tests {
                 "attn/index/select.cu",
                 &["::pie::attn::index::pie_index_select_rows"],
             ),
-            ("attn/kv_envelope.cu", &["::pie::attn::dot<256>"]),
+            (
+                "attn/qkv_append.cu",
+                &[
+                    "::pie::attn::qkv_decode_qk_norm_rope_vnorm_write_kv<::pie::i32(128), false>",
+                    "::pie::attn::qkv_decode_qk_norm_rope_vnorm_write_kv_warp<::pie::i32(64), false>",
+                ],
+            ),
             (
                 "attn/merge.cu",
                 &[
@@ -491,17 +494,11 @@ mod tests {
             ),
             (
                 "elemwise/hc_sm100.cu",
-                &[
-                    "::pie::elemwise::hc_fold_pre_tc5<4096, false>",
-                    "::pie::elemwise::pie_hc_fold_pre_tc5<4096, false>",
-                ],
+                &["::pie::elemwise::pie_hc_fold_pre_tc5<4096, false>"],
             ),
             (
                 "elemwise/norm.cu",
-                &[
-                    "::pie::elemwise::rmsnorm<::pie::bf16, 256>",
-                    "::pie::elemwise::rmsnorm_plus_one<::pie::bf16, 256>",
-                ],
+                &["::pie::elemwise::rmsnorm<::pie::bf16, 256>"],
             ),
             (
                 "elemwise/rope.cu",
@@ -566,10 +563,7 @@ mod tests {
             ),
             (
                 "linear/moe/route_sm100.cu",
-                &[
-                    "::pie::linear::moe_gate_tc5<1, 64, 2, 2, 0, true>",
-                    "::pie::linear::pie_moe_gate_tc5<1, 64, 2, 2, 0, true>",
-                ],
+                &["::pie::linear::pie_moe_gate_tc5<1, 64, 2, 2, 0, true>"],
             ),
             (
                 "linear/moe/select_fp4_sm100.cu",
@@ -579,13 +573,7 @@ mod tests {
                 "linear/w8a16_sm80.cu",
                 &["::pie::linear::fp8_w8a16_mma<1, 2, 1, 8, 4, 128>"],
             ),
-            (
-                "ssm/gdn_prep.cu",
-                &[
-                    "::pie::ssm::widen<::pie::bf16>",
-                    "::pie::ssm::narrow<::pie::bf16>",
-                ],
-            ),
+            ("ssm/gdn_prep.cu", &["::pie::ssm::widen<::pie::bf16>"]),
         ];
         let mut all: Vec<(&'static str, Vec<String>)> = listed
             .iter()

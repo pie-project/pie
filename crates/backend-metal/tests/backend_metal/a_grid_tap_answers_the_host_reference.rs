@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `gather.grid_taps`'s kernel (`kernels/metal/gather/grid_taps.metal`)
 //! against the host reference, each kind over stills smaller and larger
 //! than the table: corners (the grid stretched corner to corner), axes (a
@@ -62,11 +60,10 @@ fn reference(kind: TapKind, row: i32, col: i32, rows: i32, cols: i32) -> (Vec<i3
 
 #[test]
 fn a_grid_tap_answers_the_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let mut keep = Vec::new();

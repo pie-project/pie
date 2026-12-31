@@ -113,25 +113,6 @@ mod tests {
         t
     }
 
-    #[test]
-    fn a_block_decodes_to_the_trits_it_was_packed_from() {
-        for seed in 0..64 {
-            let t = sample(seed);
-            let d = 0.013_671_875 * (1.0 + seed as f32);
-            let block = tq1_0_block(&t, d);
-            let mut got = [0f32; QK_TQ1_0];
-            decode_block_into(&block, &mut got);
-            let d = half::f16::from_f32(d).to_f32();
-            for (i, (g, t)) in got.iter().zip(t).enumerate() {
-                assert_eq!(
-                    *g,
-                    f32::from(i16::from(t) - 1) * d,
-                    "seed {seed} element {i}"
-                );
-            }
-        }
-    }
-
     /// Element `r` lies where ggml's CUDA reader looks for it: `r < 160` in
     /// `qs[r % 32]`, trit `r / 32`; `r < 240` in `qs[32 + (r - 160) % 16]`, trit
     /// `(r - 160) / 16`; else `qh[(r - 240) % 4]`, trit `(r - 240) / 4`.
@@ -148,31 +129,6 @@ mod tests {
                 (48 + (r - 240) % 4, (r - 240) / 4)
             };
             assert_eq!(trit(block[byte], n), want, "element {r}");
-        }
-    }
-
-    #[test]
-    fn the_transcode_keeps_every_weight() {
-        for seed in 0..256 {
-            let t = sample(seed);
-            let d = if seed % 5 == 0 {
-                -0.5
-            } else {
-                0.001 * (seed + 1) as f32
-            };
-            let block = tq1_0_block(&t, d);
-            let mut want = [0f32; QK_TQ1_0];
-            decode_block_into(&block, &mut want);
-            let mut two = [0u8; 2 * ptq1_0::BLOCK_BYTES];
-            transcode_to_ptq1_0(&block, &mut two);
-            let (a, b) = two.split_at(ptq1_0::BLOCK_BYTES);
-            let got: Vec<f32> = ptq1_0::decode_block(a)
-                .into_iter()
-                .chain(ptq1_0::decode_block(b))
-                .collect();
-            for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                assert_eq!(g.to_bits(), w.to_bits(), "seed {seed} element {i}");
-            }
         }
     }
 

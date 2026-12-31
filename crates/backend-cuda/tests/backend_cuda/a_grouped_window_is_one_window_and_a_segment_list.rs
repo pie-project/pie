@@ -46,7 +46,7 @@ fn deployment() -> (Trace, CompiledModel, CompiledModel) {
         .with_places([("attn.o_proj", 16)], Platform::Cuda)
         .expect("its attention's output")
         .trace(Platform::Cuda);
-    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+    poem_compiler::regime::desugar_with_defaults(&mut trace)
         .expect("regime desugar restores the decode/prefill axis");
     let catalog =
         poem_compiler::kernels::builtin_catalog("cuda").filtered(|spec| spec.symbol == CORRECTION);

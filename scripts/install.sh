@@ -93,14 +93,11 @@ if [ "$os" = darwin ] && [ "$arch" != aarch64 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Auto-pick flavor (Linux x86_64 only)
+# Auto-pick flavor
 #
-# CUDA toolkit -> minimum driver (Linux):
-#   13.0 -> 580.65.06
-#   12.x -> 525.60.13
-# Pick the highest toolkit the installed driver supports. There is no
-# CPU/Vulkan fallback — a Linux host without a supported NVIDIA driver has
-# no prebuilt binary. Users override with PIE_FLAVOR.
+# CUDA 13.0 needs driver 580.65.06 or later on Linux.
+# Picks CUDA where the installed driver supports it. Without such a driver
+# none is picked: PIE_FLAVOR names one of the others.
 # ---------------------------------------------------------------------------
 
 detect_cuda_flavor() {
@@ -139,30 +136,11 @@ if [ -z "${PIE_FLAVOR:-}" ]; then
   fi
 fi
 
-# Map (os, arch, flavor) -> a candidate release asset name (mirrors what
+# Map (os, arch, flavor) -> the release asset's name (mirrors what
 # .github/workflows/build.yml uploads). CUDA device code is compiled at
 # runtime by NVRTC, so one CUDA build per architecture (glibc 2.28 floor)
 # serves every compute capability.
-assets_for() {
-  if [[ "$PIE_VERSION" =~ ^0\.3\. ]]; then
-    case "$os/$arch/$1" in
-      linux/x86_64/portable)            echo "pie-x86_64-manylinux_2_28.tar.gz" ;;
-      linux/aarch64/portable)           echo "pie-aarch64-manylinux_2_28.tar.gz" ;;
-      darwin/aarch64/portable)          echo "pie-aarch64-darwin.tar.gz" ;;
-      linux/x86_64/cuda12.6 \
-      | linux/x86_64/cuda12.8 \
-      | linux/x86_64/cuda13.0 \
-      | linux/x86_64/portable-cuda12.6 \
-      | linux/x86_64/portable-cuda12.8 \
-      | linux/x86_64/portable-cuda13.0)
-        echo "pie-x86_64-linux-${1}.tar.gz" ;;
-      linux/aarch64/cuda*)
-        echo "pie-aarch64-manylinux_2_28.tar.gz" ;;
-      *) return 1 ;;
-    esac
-    return 0
-  fi
-
+asset_for() {
   case "$os/$arch/$1" in
     darwin/aarch64/metal)             echo "pie-aarch64-macos-metal.tar.gz" ;;
     darwin/aarch64/wgpu)              echo "pie-aarch64-macos-wgpu.tar.gz" ;;
@@ -175,7 +153,7 @@ assets_for() {
   esac
 }
 
-candidates="$(assets_for "$PIE_FLAVOR")" || err \
+asset="$(asset_for "$PIE_FLAVOR")" || err \
   "no prebuilt 'pie' binary for $os/$arch (flavor '${PIE_FLAVOR:-unset}'). Published builds: macOS arm64 -> metal, wgpu; Linux x86_64 -> cuda13.0 (NVIDIA GPU required, driver r580+), vulkan, wgpu; Linux aarch64 -> cuda13.0 (NVIDIA GPU required, driver r580+), vulkan. Set PIE_FLAVOR to pick one.${PIE_FLAVOR_REASON:+ [$PIE_FLAVOR_REASON]}"
 
 heading "Installing Pie"
@@ -193,17 +171,9 @@ tmp="$(mktemp -d -t pie-install.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 
 step "Downloading release archive"
-asset=""
-url=""
-for cand in $candidates; do
-  cand_url="${PIE_DOWNLOAD_BASE}/${cand}"
-  debug "Trying:   ${cand_url}"
-  if fetch "$cand_url" "${tmp}/${cand}"; then
-    asset="$cand"; url="$cand_url"; break
-  fi
-done
-if [ -z "$asset" ]; then
-  err "download failed for flavor '${PIE_FLAVOR}' (tried: ${candidates}) under ${PIE_DOWNLOAD_BASE}. Check PIE_VERSION=${PIE_VERSION} and PIE_FLAVOR=${PIE_FLAVOR}, then try again."
+url="${PIE_DOWNLOAD_BASE}/${asset}"
+if ! fetch "$url" "${tmp}/${asset}"; then
+  err "download failed for ${url}. Check PIE_VERSION=${PIE_VERSION} and PIE_FLAVOR=${PIE_FLAVOR}, then try again."
 fi
 debug "Asset:    ${url}"
 
@@ -214,6 +184,11 @@ fi
 
 tar -C "${tmp}" -xzf "${tmp}/${asset}"
 [ -f "${tmp}/pie" ] || err "archive did not contain a 'pie' binary"
+lacking=""
+for kind in policies drivers models importers; do
+  [ -d "${tmp}/share/pie/${kind}" ] || lacking="${lacking:+${lacking}, }${kind}"
+done
+[ -z "$lacking" ] || err "the archive of ${PIE_VERSION} carries no ${lacking}: ${url}. Nothing was installed. This script installs 0.7.0 and later: set PIE_VERSION to one of those, or leave it unset for the latest."
 
 step "Installing binaries"
 if ! mkdir -p "${PIE_INSTALL_DIR}"; then
@@ -242,18 +217,10 @@ PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 # the importers `ztensor import` reads a release by (`<family>.poem`).
 for kind in policies drivers models importers; do
   step "Installing ${kind}"
-  if [ -d "${tmp}/share/pie/${kind}" ]; then
-    mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
-    cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
-      || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
-    ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
-  elif [ "$kind" = importers ]; then
-    detail "The archive carries no importers"
-  elif [ "$kind" = policies ]; then
-    warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
-  else
-    detail "The archive carries no ${kind}: this release has them in its binaries"
-  fi
+  mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
+  cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
+    || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
+  ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
 done
 
 # Python and JavaScript inferlets run under a language component per

@@ -6,12 +6,12 @@
 //! staged offsets' type and the kernel's are checked together. The masks are
 //! data: the same lanes stating none replay the same body and read every row.
 
+use crate::common::{Lcg, Weights, assert_close, bf16};
+use crate::common_dit::frame;
 use crate::common_encoder;
 
 use backend_cuda::Graphs;
-use common_encoder::{
-    Lcg, Rig, WIDTH, Weights, assert_close, attach, bf, frame, lane, reference_with,
-};
+use common_encoder::{Rig, WIDTH, attach, lane, reference_with};
 use engine::Engine;
 use engine::fire::{Mask, Masking};
 
@@ -107,7 +107,7 @@ fn fire_and_compare(graphs: Graphs) {
     let mut rng = Lcg::seeded(17);
     let inputs: Vec<Vec<f32>> = ROWS
         .iter()
-        .map(|&n| (0..n * WIDTH as usize).map(|_| bf(rng.unit())).collect())
+        .map(|&n| (0..n * WIDTH as usize).map(|_| bf16(rng.wide())).collect())
         .collect();
     // The masks are data: the masked fire and the maskless one replay one
     // body, each reading its own masks (a group stating none, every row).
@@ -140,7 +140,7 @@ fn a_mask_over_an_attention_stating_none_is_refused() {
     let mut rig = Rig::load_trace(trace, &weights, 64, vec![16, 32, 64], Graphs::On);
     let n = ROWS[0];
     let mut rng = Lcg::seeded(17);
-    let x: Vec<f32> = (0..n * WIDTH as usize).map(|_| bf(rng.unit())).collect();
+    let x: Vec<f32> = (0..n * WIDTH as usize).map(|_| bf16(rng.wide())).collect();
     let handles = rig.lane(n as u32);
     rig.publish(handles.instance, 0, &x);
     let mut stated = lane(&rig, 0, &handles, 0);

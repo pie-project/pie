@@ -5,9 +5,8 @@ device = "NVIDIA B200"
 
 # Each line's measured win is in the commit that set it.
 # cuBLAS over the fused skinny GEMM; selected attention and its index on
-# the tensor cores; MXFP4 experts' W4A16 GEMMs in fp16.
+# the tensor cores.
 [kernel]
-gemm.narrow_n = 8
 gemm.skinny_rows = 0
 sdpa.index_mma = true
 sdpa.selected_mma = true
@@ -15,7 +14,6 @@ sdpa.selected_mma = true
 # distributed shared memory (MiniMax-M3.1-Flash's four kv heads ran on four blocks):
 # MiniMax-M3.1-Flash mini60 raw decode 111 -> 116 tok/s
 sdpa.selected_cluster = 8
-moe.mxfp4_f16 = true
 
 # A lattice bucket between powers of two (four from 4096 rows), and a gated
 # delta fire at most 4096 rows.
@@ -28,8 +26,6 @@ walk_fire_rows = 4096
 source = "pie tune (quick, a dense 31B decoder) and the fixed points, end to end"
 # `measured` names only what a dense decoder, the tune's model, reads: no routed decision.
 measured = [
-  "kernel.gemm.heuristics",
-  "kernel.gemm.narrow_n",
   "kernel.gemm.skinny_rows",
   "kernel.gemm.workspace_mb",
   "kernel.gemv.bf16",

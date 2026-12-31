@@ -4,8 +4,7 @@
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::Fired;
-use engine::{ChannelId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
+use engine::ChannelId;
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{
@@ -73,16 +72,8 @@ fn read(context: &Context, rows: [u32; 2], held: &[f32], lanes: u32) -> Vec<Vec<
     let outputs = vec![vec![decl]; 2];
     let bound = eta_ir::validate::bind(container, outputs, EngineCaps::default())
         .expect("the epilogue binds");
-    let stages = compile_bound(&bound);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-    let registration = ProgramRegistration {
-        program_hash: 0x2a11 + u64::from(rows[0] * 2 + lanes),
-        emitted_kernels: emit_program(backend, &stages, &bound),
-        emitter_version: backend.emitter_version(),
-        region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-        launch: eta_compiler::codegen::launch::build(&bound, &stages),
-        ..Default::default()
-    };
+    let _stages = compile_bound(&bound);
+    let registration = crate::guest::registration(&bound, 0x2a11 + u64::from(rows[0] * 2 + lanes));
     let mut plane = crate::guest::alone_plane();
     let program = plane
         .register(context, &registration)

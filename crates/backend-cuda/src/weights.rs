@@ -293,38 +293,12 @@ fn restore_from_checkpoint(
                  device store"
             )));
         };
-        // Resolve the serving `.zt` plane through `TensorRecipe` (Axiom 2.2):
-        // when the on-disk layout matches `(Whole, Natural|U4g64Tiled)`,
-        // `TensorRecipe::plan` + `materialize` yields a single zero-copy mmap
-        // slice (`extra_bytes == 0`).
-        let desc = checkpoint::recipe::SourceTensorDesc {
-            name: trace.params[param].name.clone(),
-            shape: [1, len],
-            elem_bits: 8,
-            stored_layout: checkpoint::recipe::Layout::Natural,
-            file_offset: 0,
-            byte_len: len,
-            source_digest: 0,
-        };
-        let recipe_plan = checkpoint::recipe::TensorRecipe::plan(
-            &desc,
-            checkpoint::recipe::Split::Whole,
-            checkpoint::recipe::Layout::Natural,
-        )
-        .map_err(|why| Rotten::Bytes(why.to_string()))?;
-        let materialized = checkpoint::recipe::TensorRecipe::materialize(&recipe_plan, src, None)
-            .map_err(|why| Rotten::Bytes(why.to_string()))?;
-        debug_assert!(materialized.is_zero_copy() && materialized.extra_bytes() == 0);
-        let slice_ptr = match materialized {
-            checkpoint::recipe::Materialized::ZeroCopy { ref slices, .. } => slices[0].as_ptr(),
-            checkpoint::recipe::Materialized::Transformed { .. } => src.as_ptr(),
-        };
         store
             .at(place.offset.saturating_add(len))
             .map_err(|why| Rotten::Machine(format!("an image does not fit the store: {why}")))?;
         transfers.push(crate::staged_h2d::Transfer {
             dst: base + place.offset,
-            src: slice_ptr,
+            src: src.as_ptr(),
             len,
         });
         device_params.push(id);

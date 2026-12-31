@@ -8,7 +8,8 @@ use crate::{ChatRequest, Effort, Message, Role, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::Value;
 
-use super::calls::{Shape, arguments, spelled, tojson};
+use super::calls::{Shape, spelled};
+use crate::tools::schema::{arguments, tojson};
 
 pub const CALLS: &str = "<ernie:tool_call>";
 pub const SHAPE: Shape = Shape {

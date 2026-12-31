@@ -17,26 +17,6 @@ pub enum Refusal {
     Other,
 }
 
-impl Refusal {
-    pub fn name(self) -> &'static str {
-        match self {
-            Refusal::NotSupported => "not-supported",
-            Refusal::InvalidArgument => "invalid-argument",
-            Refusal::LimitExceeded => "limit-exceeded",
-            Refusal::Other => "other",
-        }
-    }
-
-    pub fn parse(name: &str) -> Refusal {
-        match name {
-            "not-supported" => Refusal::NotSupported,
-            "invalid-argument" => Refusal::InvalidArgument,
-            "limit-exceeded" => Refusal::LimitExceeded,
-            _ => Refusal::Other,
-        }
-    }
-}
-
 /// A column as committed: what the engine reads.
 pub struct Column<K, V> {
     pub rows: HashMap<K, V>,
@@ -196,7 +176,7 @@ impl<K: Hash + Eq + Clone, V: Clone + PartialEq> Column<K, V> {
     }
 }
 
-/// A retention or replication key: a working set and how many of its
+/// A retention key: a working set and how many of its
 /// first tokens (none: all).
 pub type Prefix = (String, Option<u32>);
 
@@ -233,17 +213,6 @@ impl Subject {
             | Subject::WorkingSet(id) => id,
         }
     }
-
-    pub fn parse(kind: &str, id: &str) -> Option<Subject> {
-        Some(match kind {
-            "global" => Subject::Global,
-            "process" => Subject::Process(id.to_string()),
-            "session" => Subject::Session(id.to_string()),
-            "worker" => Subject::Worker(id.to_string()),
-            "working-set" => Subject::WorkingSet(id.to_string()),
-            _ => return None,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,22 +223,7 @@ pub enum Value {
     Text(String),
 }
 
-/// Scope of a `pie:plex-ext/memory-budgets` directive.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum BudgetScope {
-    All,
-    Shard(u32),
-    Node(String),
-}
-
-/// Row key of `pie:plex-ext/memory-budgets`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct BudgetTarget {
-    pub worker: String,
-    pub scope: BudgetScope,
-}
-
-/// Row value of `pie:plex-ext/memory-budgets`.
+/// Row value of `pie:policy/memory-budgets`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BudgetDirective {
     pub device_bytes: Option<u64>,
@@ -284,21 +238,19 @@ pub const RETENTION_PRIORITY: &str = "pie:policy/retention-priority";
 pub const RETENTION_TIERS: &str = "pie:policy/retention-tiers";
 pub const PLACEMENT_WORKERS: &str = "pie:policy/placement-workers";
 pub const PLACEMENT_HELPERS: &str = "pie:policy/placement-helpers";
-pub const REPLICATION_WORKERS: &str = "pie:policy/replication-workers";
 pub const TERMINATE: &str = "pie:policy/terminate";
-/// pie's extension (`wit-ext/`, `EXTENSION.md`): cross-tenant share grants.
+/// pie's extension: cross-tenant share grants.
 pub const SHARE_GROUPS: &str = "pie:policy/share-groups";
-/// pie's extension (`wit-ext/budget.wit`): Tier-1 cluster memory governance.
+/// pie's extension: Tier-1 cluster memory governance.
 pub const MEMORY_BUDGETS: &str = "pie:policy/memory-budgets";
 
-pub const COLUMNS: [&str; 9] = [
+pub const COLUMNS: [&str; 8] = [
     SCHEDULE_PRIORITY,
     SCHEDULE_HOLD,
     RETENTION_PRIORITY,
     RETENTION_TIERS,
     PLACEMENT_WORKERS,
     PLACEMENT_HELPERS,
-    REPLICATION_WORKERS,
     SHARE_GROUPS,
     MEMORY_BUDGETS,
 ];
@@ -312,11 +264,10 @@ pub struct Tables {
     pub retention_tiers: Column<Prefix, TierSet>,
     pub placement_workers: Column<String, Vec<String>>,
     pub placement_helpers: Column<String, Vec<String>>,
-    pub replication_workers: Column<Prefix, Vec<String>>,
-    /// Group -> tenants, sorted (`pie:plex-ext/share-groups`).
+    /// Group -> tenants, sorted (`pie:policy/share-groups`).
     pub share_groups: Column<String, Vec<String>>,
-    /// `(worker, scope)` -> budget directive (`pie:plex-ext/memory-budgets`).
-    pub memory_budgets: Column<BudgetTarget, BudgetDirective>,
+    /// Worker -> budget directive (`pie:policy/memory-budgets`).
+    pub memory_budgets: Column<String, BudgetDirective>,
     /// Notes, by subject, then by (writer, name).
     pub notes: HashMap<Subject, HashMap<(String, String), Value>>,
     /// Processes to end, and why, until the port takes them.
@@ -335,9 +286,8 @@ pub struct Staged {
     pub retention_tiers: Stage<Prefix, TierSet>,
     pub placement_workers: Stage<String, Vec<String>>,
     pub placement_helpers: Stage<String, Vec<String>>,
-    pub replication_workers: Stage<Prefix, Vec<String>>,
     pub share_groups: Stage<String, Vec<String>>,
-    pub memory_budgets: Stage<BudgetTarget, BudgetDirective>,
+    pub memory_budgets: Stage<String, BudgetDirective>,
     /// A note set (some) or deleted (none), in order.
     pub notes: Vec<(Subject, String, Option<Value>)>,
     pub terminate: Vec<(String, String)>,
@@ -355,7 +305,6 @@ impl Tables {
         any |= self.retention_tiers.commit(staged.retention_tiers);
         any |= self.placement_workers.commit(staged.placement_workers);
         any |= self.placement_helpers.commit(staged.placement_helpers);
-        any |= self.replication_workers.commit(staged.replication_workers);
         any |= self.share_groups.commit(staged.share_groups);
         any |= self.memory_budgets.commit(staged.memory_budgets);
         for (subject, name, value) in staged.notes {
@@ -397,7 +346,6 @@ impl Tables {
                 RETENTION_TIERS => self.retention_tiers.withdraw(),
                 PLACEMENT_WORKERS => self.placement_workers.withdraw(),
                 PLACEMENT_HELPERS => self.placement_helpers.withdraw(),
-                REPLICATION_WORKERS => self.replication_workers.withdraw(),
                 SHARE_GROUPS => self.share_groups.withdraw(),
                 MEMORY_BUDGETS => self.memory_budgets.withdraw(),
                 _ => false,
@@ -416,15 +364,13 @@ impl Tables {
 
     pub fn reap_working_set(&mut self, id: &str) -> bool {
         self.notes.remove(&Subject::WorkingSet(id.to_string()));
-        self.retention_priority.reap(|k| k.0 == id)
-            | self.retention_tiers.reap(|k| k.0 == id)
-            | self.replication_workers.reap(|k| k.0 == id)
+        self.retention_priority.reap(|k| k.0 == id) | self.retention_tiers.reap(|k| k.0 == id)
     }
 
     /// Reaps all notes and `memory-budgets` rows targeting a departed worker.
     pub fn reap_worker(&mut self, id: &str) -> bool {
         self.notes.remove(&Subject::Worker(id.to_string()));
-        self.memory_budgets.reap(|k| k.worker == id)
+        self.memory_budgets.reap(|worker| worker == id)
     }
 }
 
@@ -436,18 +382,7 @@ mod tests {
     fn memory_budgets_commit_reap_worker_and_withdraw_fail_closed() {
         let mut tables = Tables::default();
         let mut staged = Staged::default();
-        let t1_all = BudgetTarget {
-            worker: "rt:1".into(),
-            scope: BudgetScope::All,
-        };
-        let t1_shard = BudgetTarget {
-            worker: "rt:1".into(),
-            scope: BudgetScope::Shard(0),
-        };
-        let t2_all = BudgetTarget {
-            worker: "rt:2".into(),
-            scope: BudgetScope::All,
-        };
+        let (one, two) = ("rt:1".to_string(), "rt:2".to_string());
         let d1 = BudgetDirective {
             device_bytes: Some(12 << 30),
             yield_ratio: 0.25,
@@ -458,9 +393,8 @@ mod tests {
             yield_ratio: 0.5,
             lease_ms: 5_000,
         };
-        staged.memory_budgets.set(t1_all.clone(), d1);
-        staged.memory_budgets.set(t1_shard.clone(), d1);
-        staged.memory_budgets.set(t2_all.clone(), d2);
+        staged.memory_budgets.set(one.clone(), d1);
+        staged.memory_budgets.set(two.clone(), d2);
         staged.memory_budgets.set_default(d2);
         staged.notes.push((
             Subject::Worker("rt:1".into()),
@@ -469,18 +403,16 @@ mod tests {
         ));
 
         assert!(tables.commit("gov", staged));
-        assert_eq!(tables.memory_budgets.rows.len(), 3);
+        assert_eq!(tables.memory_budgets.rows.len(), 2);
         assert_eq!(tables.memory_budgets.default, Some(d2));
         tables.memory_budgets.changed.clear();
         tables.memory_budgets.default_changed = false;
 
-        // Reaping departed worker rt:1 removes all its scopes and notes, leaving rt:2 intact.
+        // Reaping departed worker rt:1 removes its row and notes, leaving rt:2 intact.
         assert!(tables.reap_worker("rt:1"));
-        assert!(!tables.memory_budgets.rows.contains_key(&t1_all));
-        assert!(!tables.memory_budgets.rows.contains_key(&t1_shard));
-        assert!(tables.memory_budgets.rows.contains_key(&t2_all));
-        assert_eq!(tables.memory_budgets.changed.get(&t1_all), Some(&None));
-        assert_eq!(tables.memory_budgets.changed.get(&t1_shard), Some(&None));
+        assert!(!tables.memory_budgets.rows.contains_key(&one));
+        assert!(tables.memory_budgets.rows.contains_key(&two));
+        assert_eq!(tables.memory_budgets.changed.get(&one), Some(&None));
         assert!(!tables.notes.contains_key(&Subject::Worker("rt:1".into())));
 
         // Withdrawing MEMORY_BUDGETS (lease exhaustion / policy unload) clears remaining rows & default.
@@ -488,6 +420,6 @@ mod tests {
         assert!(tables.memory_budgets.rows.is_empty());
         assert_eq!(tables.memory_budgets.default, None);
         assert!(tables.memory_budgets.default_changed);
-        assert_eq!(tables.memory_budgets.changed.get(&t2_all), Some(&None));
+        assert_eq!(tables.memory_budgets.changed.get(&two), Some(&None));
     }
 }

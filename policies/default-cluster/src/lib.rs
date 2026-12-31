@@ -1,9 +1,6 @@
 //! The cluster policy pie runs when `[cluster] cluster_policies` names none.
 //! It writes each row only when it differs from what it last wrote:
 //!
-//! - `replication/workers`: every KV pool (a worker with no `device` tier)
-//!   keeps a copy of what the workers cache. Each pool's own retention
-//!   says how long.
 //! - `placement/helpers`: a process's prefill may run on any worker that
 //!   serves other workers' passes (`pie/prefill-listen`, its
 //!   `offload.listen`). Whether a pass is worth sending is its worker's

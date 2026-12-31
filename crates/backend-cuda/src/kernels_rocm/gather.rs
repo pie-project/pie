@@ -20,8 +20,7 @@ pub(crate) use ngram::fold_kernel as ngram_fold_kernel;
 pub use ngram::{ngram_ids, ngram_ids_carried, ngram_ids_chunked, ngram_ids_fold};
 pub use pixels::{grid_taps, pixels};
 pub use rows::{
-    embed, embed_scale_add, embed_scale_add_select, embed_tabled, embed_vocab_shard, gather_rows,
-    pack_rows, scatter_rows, slice, split_q_gate, split_qkv, split_qkv_padded, split_rows,
-    transpose, unpack_rows,
+    embed, embed_tabled, embed_vocab_shard, gather_rows, pack_rows, scatter_rows, slice,
+    split_q_gate, split_qkv, split_qkv_padded, split_rows, transpose, unpack_rows,
 };
 pub use scatter_live::scatter_live_rows;

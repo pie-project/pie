@@ -57,13 +57,11 @@ impl Rig for Cuda {
             },
             ..DeviceBoot::default()
         };
-        backend_cuda::open(boot, crate::common_encoder::contract_for).expect("the engine opens")
+        backend_cuda::open(boot, crate::common::contract_for).expect("the engine opens")
     }
 
     fn device() -> engine::Allowance {
-        engine::Allowance {
-            budget: Some(BUDGET),
-        }
+        crate::common::past_held(0, BUDGET)
     }
 
     fn ran(engine: &mut Self::Engine, _way: usize) -> Ran {

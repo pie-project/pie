@@ -27,6 +27,8 @@ The checks, the ones the rest of the convention leans on:
   * the CUDA, ROCm and Metal manifests: an output a kernel reads before it
     writes it is written by another launch of its plan, or declared `inplace`
     (Metal's launcher copies the input there where the two lie apart);
+  * the Metal headers: each includes the tree's own files alone, and a shader
+    includes it (`pie_layout.h`, the host's copy, aside);
   * the ROCm manifests: a launch that takes `LIVE_ROWS` takes `WINDOW` too. A
     captured graph is replayed there with the arguments it was captured with,
     so the rows of the fire at hand reach a kernel by its device window alone.
@@ -392,13 +394,32 @@ def metal_misdirected_launches(crate):
     return found
 
 
+def metal_headers():
+    """Headers that reach out of the tree, and headers no shader reaches."""
+    tree = REPO / "kernels/metal"
+    include = re.compile(r'(?m)^\s*#include\s*"([^"]+)"')
+    headers = sorted(tree.rglob("*.h"))
+    own = {p.name for p in tree.rglob("*") if p.is_file()}
+    included, found = set(), []
+    for path in [*tree.rglob("*.metal"), *headers]:
+        names = {name.split("/")[-1] for name in include.findall(path.read_text())}
+        included |= names
+        if path.suffix == ".h":
+            rel = path.relative_to(REPO)
+            found += [f"{rel}: includes `{n}`, no file of the tree" for n in sorted(names - own)]
+    for path in headers:
+        if path.name != "pie_layout.h" and path.name not in included:
+            found.append(f"{path.relative_to(REPO)}: no shader includes it")
+    return found
+
+
 # kernels-slang: one Slang tree both engines fire from. An entry is a
 # `// pie:instantiate NAME ...` line; the host names it in a literal
 # (`"gather_rows_copy_words"`) or splices it with `format!`
 # (`"linear_kquant{}_{}_bf16"`), and names a unit in a `const` (`"linear/kquant.slang"`).
 # The convention's kernel groups.
 GROUPS = {
-    "prim", "attn", "ssm", "linear", "elemwise", "conv", "gather", "sampling", "collective",
+    "prim", "attn", "ssm", "linear", "elemwise", "conv", "gather", "sampling",
     "runtime",
 }
 SLANG_TREES = ["kernels/vulkan", "kernels/wgpu"]
@@ -410,7 +431,7 @@ SLANG_MANIFESTS = ["kernels/vulkan", "kernels/wgpu"]
 SLANG_INSTANTIATE = re.compile(r"(?m)^\s*// pie:instantiate (\w+)")
 SLANG_UNIT = re.compile(r'"([a-z_0-9/]+\.slang)"')
 SLANG_ENTRY = re.compile(
-    r'"((?:prim|attn|ssm|linear|elemwise|conv|gather|sampling|collective|runtime)_[\w{}:]*)"'
+    r'"((?:prim|attn|ssm|linear|elemwise|conv|gather|sampling|runtime)_[\w{}:]*)"'
 )
 
 
@@ -451,6 +472,13 @@ def slang_host(unit):
     return None
 
 
+def slang_launched(unit):
+    """Whether a manifest launches `unit`: its plans are its host."""
+    source = f'source = "{unit}.slang"'
+    return any(source in path.read_text()
+               for tree in SLANG_MANIFESTS for path in sorted((REPO / tree).rglob("*.poem")))
+
+
 def slang_checks():
     findings = []
     all_units = {}
@@ -458,12 +486,10 @@ def slang_checks():
         units = slang_tree(tree_rel)
         for unit, names in units.items():
             all_units.setdefault(unit, []).extend(n for n in names if n not in all_units.get(unit, []))
-            if unit == "pie_layout":
-                continue
             group = unit.split("/")[0]
             if "/" not in unit or group not in GROUPS:
                 findings.append(f"{tree_rel}/{unit}.slang: `{group}` is not one of the convention's groups")
-            elif group != "prim" and slang_host(unit) is None:
+            elif group != "prim" and slang_host(unit) is None and not slang_launched(unit):
                 findings.append(f"{tree_rel}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
     entries = {name for names in all_units.values() for name in names}
     patterns = []
@@ -747,6 +773,7 @@ def main():
     for crate in METAL:
         findings += metal_unnamed_entries(crate)
         findings += metal_misdirected_launches(crate)
+    findings += metal_headers()
     findings += slang_checks()
     findings += host_mirror()
     for tree in ("cuda", "rocm"):

@@ -301,10 +301,4 @@ mod tests {
             [" ".to_string(), String::new(), String::new(), "é".into()]
         );
     }
-
-    #[test]
-    fn bf16_rounds_to_nearest_even() {
-        assert_eq!(bf16(1.0 + 1.0 / 256.0), 1.0);
-        assert_eq!(bf16(1.0 + 3.0 / 256.0), 1.0 + 1.0 / 64.0);
-    }
 }

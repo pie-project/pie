@@ -854,29 +854,6 @@ impl Windows {
     }
 
     #[must_use]
-    pub fn covers_fire(&self, rows: u32) -> bool {
-        (0..self.regions()).all(|region| {
-            (0..self.runs(region)).all(|run| {
-                let window = self.at(region, run);
-                window.span().rows == 0 || window.is_whole(rows)
-            })
-        })
-    }
-
-    #[must_use]
-    pub fn covers_fire_shifted(&self, rows: u32, shifted: &[bool], lane_shifted: &[bool]) -> bool {
-        (0..self.regions()).all(|region| {
-            self.admit_axes(
-                region,
-                poem_ir::PerAxis::new([rows, 0, 0]),
-                shifted,
-                lane_shifted,
-                Staging::NONE,
-            ) == Admit::Captured
-        })
-    }
-
-    #[must_use]
     pub fn admits(&self, rows: u32, shifted: &[bool], lane_shifted: &[bool]) -> Vec<Admit> {
         self.admits_axes(
             poem_ir::PerAxis::new([rows, 0, 0]),
@@ -937,7 +914,7 @@ impl Windows {
         if self.axis_of(region) == poem_ir::RowAxis::Voxels {
             return Admit::Island;
         }
-        // Axiom 4.1: an EagerOnly cover with no CaptureSafe fallback is never
+        // An EagerOnly cover with no CaptureSafe fallback is never
         // placed inside a captured CUDA Graph, nor is a host-staged collective.
         if self
             .eager_only

@@ -121,8 +121,4 @@ impl poem_exec::DispatchProbe for Run<'_> {
             }
         }
     }
-
-    fn reached(&mut self, node_end: u32) {
-        Run::reached(self, node_end);
-    }
 }

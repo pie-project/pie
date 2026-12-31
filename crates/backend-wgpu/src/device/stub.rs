@@ -61,11 +61,6 @@ impl Context {
     }
 
     #[must_use]
-    pub fn measures_outside(&self) -> bool {
-        match self.never {}
-    }
-
-    #[must_use]
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         match self.never {}
     }
@@ -315,11 +310,6 @@ impl Buffer {
     }
 
     #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        match self.never {}
-    }
-
-    #[must_use]
     pub fn is_host(&self) -> bool {
         match self.never {}
     }
@@ -497,9 +487,4 @@ impl Pipelines {
     pub fn hold(_device: &Context, _file: &'static str, _key: &'static str) -> Result<()> {
         Err(Fault::Deviceless)
     }
-}
-
-#[must_use]
-pub fn bind_traffic() -> (u64, u64) {
-    (0, 0)
 }

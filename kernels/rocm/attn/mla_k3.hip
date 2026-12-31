@@ -1,5 +1,5 @@
 /*
- * Pie ROCm/HIP MLA Latents & MLA Decode Kernels (`kernels/rocm/attn/mla_k3.hip`).
+ * Pie ROCm/HIP MLA Latents (`kernels/rocm/attn/mla_k3.hip`).
  */
 
 #include "include/pie_layout.h"
@@ -64,63 +64,3 @@ extern "C" __global__ void pie_mla_latents_bf16(
         kv_lora_rank, eps, weight_is_f32);
 }
 
-extern "C" __global__ void pie_mla_decode_bf16(
-    const pie::bf16* __restrict__ q_nope,
-    const pie::bf16* __restrict__ q_pe,
-    const pie::bf16* __restrict__ kv_latent_pages,
-    const pie::PieSeqKvMeta* __restrict__ meta,
-    pie::bf16* __restrict__ out,
-    uint32_t q_heads,
-    uint32_t kv_lora_rank,
-    uint32_t pe_dim,
-    float sm_scale
-) {
-    const uint32_t seq = blockIdx.x;
-    const uint32_t qh = blockIdx.y;
-    if (seq >= meta->num_seqs || qh >= q_heads) return;
-    const uint32_t page_size = meta->page_size;
-    const uint32_t* kv_page_indptr = reinterpret_cast<const uint32_t*>(meta->kv_page_indptr);
-    const uint32_t* kv_page_indices = reinterpret_cast<const uint32_t*>(meta->kv_page_indices);
-    const uint32_t* kv_last_page_lens = reinterpret_cast<const uint32_t*>(meta->kv_last_page_lens);
-    const uint32_t p_first = kv_page_indptr[seq];
-    const uint32_t p_cnt = kv_page_indptr[seq + 1u] - p_first;
-    const uint32_t kv_len = (p_cnt == 0u) ? 0u : ((p_cnt - 1u) * page_size + kv_last_page_lens[seq]);
-    const uint32_t row_stride = kv_lora_rank + pe_dim;
-
-    const pie::bf16* qn = q_nope + (static_cast<size_t>(seq) * q_heads + qh) * kv_lora_rank;
-    const pie::bf16* qp = q_pe + (static_cast<size_t>(seq) * q_heads + qh) * pe_dim;
-    pie::bf16* orow = out + (static_cast<size_t>(seq) * q_heads + qh) * kv_lora_rank;
-
-    float m_max = -1.0e38f;
-    float l_sum = 0.0f;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
-    for (uint32_t kp = 0u; kp < kv_len; ++kp) {
-        const uint32_t page = kv_page_indices[p_first + kp / page_size];
-        const uint32_t off = kp % page_size;
-        const pie::bf16* kv_row = kv_latent_pages + (static_cast<size_t>(page) * page_size + off) * row_stride;
-        float dot = 0.0f;
-        for (uint32_t d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
-            dot = fmaf(pie::to_f32(qn[d]), pie::to_f32(kv_row[d]), dot);
-        }
-        for (uint32_t d = threadIdx.x; d < pe_dim; d += blockDim.x) {
-            dot = fmaf(pie::to_f32(qp[d]), pie::to_f32(kv_row[kv_lora_rank + d]), dot);
-        }
-        const float score = mla_block_sum(dot) * sm_scale;
-        const float new_max = fmaxf(m_max, score);
-        const float alpha = expf(m_max - new_max);
-        const float p = expf(score - new_max);
-        l_sum = l_sum * alpha + p;
-        m_max = new_max;
-        int ri = 0;
-        for (uint32_t d = threadIdx.x; d < kv_lora_rank && ri < 8; d += blockDim.x) {
-            acc[ri] = fmaf(p, pie::to_f32(kv_row[d]), acc[ri] * alpha);
-            ++ri;
-        }
-    }
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    int ri = 0;
-    for (uint32_t d = threadIdx.x; d < kv_lora_rank && ri < 8; d += blockDim.x) {
-        orow[d] = pie::from_f32<pie::bf16>(acc[ri++] * inv_l);
-    }
-}

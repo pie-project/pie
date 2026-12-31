@@ -1090,22 +1090,6 @@ impl Program {
         u32::try_from(n).ok()
     }
 
-    /// The names of the fields of the model's state, when its state is a
-    /// `struct`.
-    #[must_use]
-    pub fn state_fields(&self) -> Vec<String> {
-        let model = self.frozen_model();
-        starlark::values::structs::StructRef::from_value(model.state.to_value())
-            .map(|s| s.iter().map(|(k, _)| k.as_str().to_string()).collect())
-            .unwrap_or_default()
-    }
-
-    /// Whether the model states how its checkpoints are read.
-    #[must_use]
-    pub fn reads_checkpoints(&self) -> bool {
-        !self.frozen_model().checkpoints.is_none()
-    }
-
     /// Whether the program's files define `name`, a module's top-level name.
     #[must_use]
     pub fn defines(&self, file: &str, name: &str) -> bool {
@@ -1667,27 +1651,6 @@ impl Program {
         })
     }
 
-    /// [`Program::import_lowered`], the release read by the importer at
-    /// `importer` (its `checkpoints(b, s, c)`, `c` this program's dimensions),
-    /// or, with none, by the model's own `checkpoints(b, s)`.
-    pub fn import_lowered_by(
-        &self,
-        src: &ztensor::Source,
-        platform: Platform,
-        knobs: &Knobs,
-        lowering: &crate::Lowering,
-        importer: Option<&std::path::Path>,
-    ) -> Result<ModelContract, crate::import::Error> {
-        let importer = importer
-            .map(|file| imported_by(file, &self.source))
-            .transpose()
-            .map_err(|e| crate::import::Error::Illegible {
-                name: self.entry.clone(),
-                detail: format!("{e:#}"),
-            })?;
-        self.import_reading(src, Some(platform), knobs, lowering, importer, None)
-    }
-
     fn import_reading(
         &self,
         src: &ztensor::Source,
@@ -1831,7 +1794,6 @@ impl Program {
                     return Ok(ModelContract {
                         alignment: 0,
                         tensors: Vec::new(),
-                        groups: Vec::new(),
                         factors: BTreeMap::new(),
                     });
                 }
@@ -3591,7 +3553,7 @@ fn layouts_of<'v>(
             }
             Read::One(w, leg)
             | Read::Over(w, leg, _)
-            | Read::Columns(w, leg, _, _)
+            | Read::Columns(w, leg, ..)
             | Read::Rows(w, leg, _, _)
             | Read::Gathered(w, leg, _)
             | Read::Scaled(w, leg, _) => (w, vec![leg]),
@@ -3617,7 +3579,7 @@ fn layouts_of<'v>(
                     w.name
                 );
             }
-            let value = heap.alloc(crate::star::values::WeightValue::new(w.clone()));
+            let value = heap.alloc(crate::star::values::WeightValue::new(read.packed_as(w)));
             let stated = eval
                 .eval_function(told, &[value, heap.alloc(leg.as_str())], &[])
                 .map_err(|e| {
@@ -3761,7 +3723,7 @@ fn probe(
             formats::READS.with(|r| {
                 for read in r.borrow().iter() {
                     if let Some((w, names)) = read.sources() {
-                        formats::note_leaf(w, names);
+                        formats::note_leaf(&read.packed_as(w), names);
                     }
                 }
             });
@@ -4656,85 +4618,6 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
         return m.checkpoints;
     }
     model_in(model).checkpoints.to_value()
-}
-
-/// Whether `new` (a program's trace) serves every lane `old` (another
-/// trace of it) does: for each pick of a value for every switch they
-/// declare, the two pinned to it hash alike ([`poem_ir::lane::lane_hash`]).
-/// A switch whose arms one step reads together (a decoder's cross-attention
-/// reading the memory stream beside its own tokens) is no lane's: pinned to
-/// one value it would cut what the other arm feeds, so it is left unpinned,
-/// and the two must leave the same switches so. The number of lanes
-/// compared, or the first lane that differs and how.
-///
-/// # Errors
-///
-/// The two declare other switches, read other switches' arms together, or
-/// a lane differs.
-pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
-    use poem_ir::lane::{lane_hash, pinned};
-    let switches = |t: &Recorded| -> Vec<(String, Vec<String>)> {
-        let mut s: Vec<_> = t
-            .facts
-            .switches
-            .iter()
-            .map(|d| (d.name.clone(), d.values.clone()))
-            .collect();
-        s.sort();
-        s
-    };
-    let declared = switches(old);
-    if declared != switches(new) {
-        return Err(format!(
-            "`old` declares the switches {declared:?}, the program {:?}",
-            switches(new)
-        ));
-    }
-    // The switches each reads arms of together: those a pin to one of their
-    // values alone leaves a kept node reading a value it cuts.
-    let joint = |t: &Recorded| -> Vec<&str> {
-        declared
-            .iter()
-            .filter(|(name, values)| {
-                values
-                    .iter()
-                    .any(|v| pinned(t, &[(name.as_str(), v.as_str())]).is_err())
-            })
-            .map(|(name, _)| name.as_str())
-            .collect()
-    };
-    let together = joint(old);
-    if together != joint(new) {
-        return Err(format!(
-            "`old` reads the arms of {together:?} together, the program of {:?}",
-            joint(new)
-        ));
-    }
-    let mut picks: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
-    for (name, values) in declared
-        .iter()
-        .filter(|(n, _)| !together.contains(&n.as_str()))
-    {
-        picks = picks
-            .into_iter()
-            .flat_map(|pick| {
-                values.iter().map(move |v| {
-                    let mut pick = pick.clone();
-                    pick.push((name.as_str(), v.as_str()));
-                    pick
-                })
-            })
-            .collect();
-    }
-    for pick in &picks {
-        let (a, b) = (pinned(old, pick)?, pinned(new, pick)?);
-        if lane_hash(&a) != lane_hash(&b) {
-            let how = poem_ir::canon::difference(&a, &b)
-                .unwrap_or_else(|| "their normal forms differ".to_string());
-            return Err(format!("the lane {pick:?} differs: {how}"));
-        }
-    }
-    Ok(picks.len())
 }
 
 /// A model's `warns` (`program(..., warns = ...)`): a line each.

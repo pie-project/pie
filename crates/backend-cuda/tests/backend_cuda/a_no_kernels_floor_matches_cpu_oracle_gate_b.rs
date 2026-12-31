@@ -7,8 +7,9 @@
 //! (a size the test adds),
 //! asserting Gate B `min_row_cos >= 0.9995` (bf16).
 
+use crate::common::cosine;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
@@ -19,14 +20,6 @@ use poem_ir::{Binding, Trace};
 const CEILING: u32 = 256;
 const CONTEXT: u32 = 128;
 const PAGE: u32 = 16;
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn generate_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
@@ -74,19 +67,6 @@ fn generate_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
     }
     writer.finish().expect("finish checkpoint");
     host_map
-}
-
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for (&x, &y) in a.iter().zip(b) {
-        dot += f64::from(x) * f64::from(y);
-        na += f64::from(x) * f64::from(x);
-        nb += f64::from(y) * f64::from(y);
-    }
-    dot / (na.sqrt() * nb.sqrt()).max(1e-30)
 }
 
 /// Qwen 4's graph at toy widths, its layers the real model's kinds: a size
@@ -167,13 +147,8 @@ fn verify_model_gate_b(
     next_tok: u32,
     min_e2e_cos: f64,
 ) {
-    let dir = std::env::temp_dir().join(format!(
-        "pie-k0b-gate-b-{model_name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let _scratch = Scratch(dir.clone());
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     let ckpt = dir.join(format!("{model_name}.zt"));
 
     let weights = generate_weights(&ckpt, &base_trace);
@@ -183,7 +158,7 @@ fn verify_model_gate_b(
         .expect("contract");
     drop(source);
 
-    // 1. Run `--no-kernels` Reference Floor on L40S GPU (0 `Binding::Pack` covers).
+    // 1. Run `--no-kernels` Reference Floor.
     let knobs = backend_cuda::Knobs {
         profiles: Some(dir.clone()),
         no_kernels: true,
@@ -240,54 +215,28 @@ fn verify_model_gate_b(
         .expect("gpu floor decode")
         .remove(0);
 
-    // 2. Compare against `backend-cpu` ground-truth oracle (Gate B) when the
-    //    host forward supports every op in the trace, and always compare
-    //    against the full accelerated CUDA path (Gate A: min_row_cos >= 0.9999).
-    let oracle_res = backend_cpu::Forward::new(base_trace.clone(), None, &|name, count| {
-        let plane = weights
-            .get(name)
-            .unwrap_or_else(|| panic!("missing weight {name}"));
+    // 2. The host oracle.
+    let mut oracle = backend_cpu::Forward::new(base_trace.clone(), None, &|name, count| {
+        let plane = &weights[name];
         assert_eq!(plane.len(), count);
         plane.clone()
     })
-    .map(|o| o.at_context(CONTEXT, PAGE))
-    .and_then(|mut oracle| {
-        let p = oracle.step(prompt, 0, prefill_word)?;
-        let d = oracle.step(&[next_tok], prompt.len() as u32, decode_word)?;
-        Ok((p, d))
-    });
-
-    if let Ok((cpu_prefill_outs, cpu_decode_outs)) = oracle_res {
-        let extract_logits = |outs: Vec<backend_cpu::forward::Output>| -> Vec<f32> {
-            match outs
-                .into_iter()
-                .find(|o| o.name == "logits")
-                .expect("oracle logits output")
-                .values
-            {
-                backend_cpu::forward::Values::F32(v) => v,
-                other => panic!("unexpected oracle logits variant: {other:?}"),
-            }
+    .unwrap_or_else(|why| panic!("{model_name}: the host loads: {why}"))
+    .at_context(CONTEXT, PAGE);
+    let mut at = 0;
+    for (what, tokens, word, gpu) in [
+        ("prefill", prompt, prefill_word, &gpu_prefill),
+        ("decode", &[next_tok][..], decode_word, &gpu_decode),
+    ] {
+        let outs = (oracle.step(tokens, at, word))
+            .unwrap_or_else(|why| panic!("{model_name}: the host's {what}: {why}"));
+        at += tokens.len() as u32;
+        let logits = outs.into_iter().find(|o| o.name == "logits");
+        let Some(backend_cpu::forward::Values::F32(all)) = logits.map(|o| o.values) else {
+            panic!("{model_name}: the host reads out no float logits");
         };
-        let cpu_prefill_all = extract_logits(cpu_prefill_outs);
-        let vocab = gpu_prefill.len();
-        let cpu_prefill_last = &cpu_prefill_all[cpu_prefill_all.len() - vocab..];
-        let cpu_decode_all = extract_logits(cpu_decode_outs);
-        let cpu_decode_last = &cpu_decode_all[cpu_decode_all.len() - vocab..];
-
-        let cos_prefill = cosine(&gpu_prefill, cpu_prefill_last);
-        let cos_decode = cosine(&gpu_decode, cpu_decode_last);
-        eprintln!(
-            "[{model_name}] Gate B (--no-kernels CUDA floor vs backend-cpu oracle): prefill_cos={cos_prefill:.6}, decode_cos={cos_decode:.6}"
-        );
-        assert!(
-            cos_prefill >= 0.9995,
-            "{model_name} prefill failed Gate B (bf16 min_row_cos >= 0.9995): got {cos_prefill}"
-        );
-        assert!(
-            cos_decode >= 0.9995,
-            "{model_name} decode failed Gate B (bf16 min_row_cos >= 0.9995): got {cos_decode}"
-        );
+        let cos = cosine(gpu, &all[all.len() - gpu.len()..]);
+        assert!(cos >= 0.9995, "{model_name} {what}: {cos} from the host's");
     }
 
     // 3. Full accelerated CUDA path vs `--no-kernels` Reference Floor (Gate A).
@@ -328,9 +277,6 @@ fn verify_model_gate_b(
 
     let gate_a_prefill = cosine(&gpu_prefill, &accel_prefill);
     let gate_a_decode = cosine(&gpu_decode, &accel_decode);
-    eprintln!(
-        "[{model_name}] Gate A (accelerated CUDA vs --no-kernels floor): prefill_cos={gate_a_prefill:.6}, decode_cos={gate_a_decode:.6}"
-    );
     assert!(
         gate_a_prefill >= min_e2e_cos,
         "{model_name} prefill failed Gate A (min_row_cos >= {min_e2e_cos}): got {gate_a_prefill}"

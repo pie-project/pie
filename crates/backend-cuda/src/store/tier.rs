@@ -1,52 +1,9 @@
 //! The host and disk tiers beside the device pool: their slots, the copies
-//! between them and the device, and the taps and exports of kv pages.
+//! between them and the device, and the kv pages read and written as bytes
+//! or exported.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
-
-/// `slots` of `shelf`, one after another, each its planes in order.
-pub(super) fn read_shelf(shelf: &Shelf, slots: &[u32]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for &slot in slots {
-        for (plane, &bytes) in shelf.planes.iter().enumerate() {
-            let (pinned, at) = shelf.place(slot, plane).expect("backed by the caller");
-            out.extend_from_slice(pinned.view(at, bytes).expect("inside its chunk"));
-        }
-    }
-    out
-}
-
-/// Writes `bytes`, as [`read_shelf`] lays them out, into `slots` of `shelf`.
-pub(super) fn write_shelf(
-    shelf: &Shelf,
-    slots: &[u32],
-    bytes: &[u8],
-    what: &'static str,
-) -> Result<()> {
-    let slot_bytes: u64 = shelf.planes.iter().sum();
-    let need = slots.len() as u64 * slot_bytes;
-    if bytes.len() as u64 != need {
-        return Err(Fault::Ceiling {
-            what,
-            need,
-            have: bytes.len() as u64,
-        });
-    }
-    let mut from = 0;
-    for &slot in slots {
-        for (plane, &len) in shelf.planes.iter().enumerate() {
-            let (pinned, at) = shelf.place(slot, plane).expect("backed by the caller");
-            let len = usize::try_from(len).unwrap_or(0);
-            let at = usize::try_from(at).unwrap_or(usize::MAX);
-            assert!(
-                pinned.write(at, &bytes[from..from + len]),
-                "inside its chunk"
-            );
-            from += len;
-        }
-    }
-    Ok(())
-}
 
 /// A slot-file write failing for want of room on its file system is the
 /// tier below full ([`Fault::TierFull`]): nothing on the device changed.
@@ -69,13 +26,11 @@ pub enum Tier {
 }
 
 /// A move of kv pages between the device and their host slots, on the
-/// swap stream, or a tap's read-out: its device pages, the host slots it
-/// reads or writes, and the event it lands at.
+/// swap stream: its device pages and the event it lands at.
 #[derive(Debug)]
 pub(super) struct Swap {
     pub(super) landed: crate::device::graph::Event,
     pub(super) paged: Vec<u32>,
-    pub(super) host: Vec<u32>,
     /// It holds slots a fire names by no kv run (a window list's, a
     /// record's, the rs list's): every fire waits for it.
     pub(super) wide: bool,
@@ -190,120 +145,6 @@ pub(super) fn keep_edges(
     }
     Ok(())
 }
-/// The pinned host kv slots a page's bytes are read out to and written in
-/// from by plane ([`Pools::read_host_kv`], a tap's read-out). Each paged
-/// plane keeps its host pages side by side, as its device arena does, so a
-/// run of pages moves in one copy. What a runtime parks moves through the
-/// host tier instead ([`Pools::copy_tier_slots`]).
-#[derive(Debug)]
-pub(super) struct HostKv {
-    pub(super) paged: Shelf,
-}
-
-/// The bytes a host shelf pins at a time.
-pub(super) const SHELF_CHUNK: u64 = 256 << 20;
-
-/// One kind of host slot, pinned a chunk of slots at a time as a copy first
-/// touches it. A chunk lays its slots out plane by plane, so a run of slots
-/// within one chunk is one span a plane.
-#[derive(Debug, Default)]
-pub(super) struct Shelf {
-    pub(super) planes: Vec<u64>,
-    pub(super) slots: u32,
-    pub(super) per_chunk: u32,
-    pub(super) chunks: Vec<Option<crate::device::Pinned>>,
-}
-
-impl Shelf {
-    fn new(planes: Vec<u64>, slots: u32) -> Shelf {
-        let slot: u64 = planes.iter().sum();
-        let per_chunk = (SHELF_CHUNK / slot.max(1)).clamp(1, u64::from(slots.max(1)));
-        let per_chunk = u32::try_from(per_chunk).unwrap_or(u32::MAX);
-        Shelf {
-            planes,
-            slots,
-            per_chunk,
-            chunks: (0..slots.div_ceil(per_chunk)).map(|_| None).collect(),
-        }
-    }
-
-    /// Pins the chunks that hold `slots`.
-    fn back(&mut self, slots: impl IntoIterator<Item = u32>, what: &'static str) -> Result<()> {
-        let slot_bytes: u64 = self.planes.iter().sum();
-        for slot in slots {
-            if slot >= self.slots {
-                return Err(Fault::Ceiling {
-                    what,
-                    need: u64::from(slot) + 1,
-                    have: u64::from(self.slots),
-                });
-            }
-            let chunk = slot / self.per_chunk;
-            if self.chunks[chunk as usize].is_none() {
-                let held = (self.slots - chunk * self.per_chunk).min(self.per_chunk);
-                let bytes = usize::try_from(u64::from(held) * slot_bytes).unwrap_or(usize::MAX);
-                let pinned = huge_tier(bytes)
-                    .map_or_else(|| crate::device::Pinned::mapped_uninit(bytes), Ok)?;
-                self.chunks[chunk as usize] = Some(pinned);
-            }
-        }
-        Ok(())
-    }
-
-    /// The pinned chunk holding `slot`, and where its `plane` starts in it;
-    /// `None` until [`Self::back`] pins it.
-    fn place(&self, slot: u32, plane: usize) -> Option<(&crate::device::Pinned, u64)> {
-        let chunk = slot / self.per_chunk;
-        let pinned = self.chunks.get(chunk as usize)?.as_ref()?;
-        let held = (self.slots - chunk * self.per_chunk).min(self.per_chunk);
-        let before: u64 = self.planes[..plane].iter().sum();
-        Some((
-            pinned,
-            before * u64::from(held) + u64::from(slot % self.per_chunk) * self.planes[plane],
-        ))
-    }
-
-    fn at(&self, slot: u32, plane: usize) -> Result<u64> {
-        self.place(slot, plane)
-            .map(|(pinned, offset)| pinned.host() as u64 + offset)
-            .ok_or(Fault::Ceiling {
-                what: "pinned host slots",
-                need: u64::from(slot) + 1,
-                have: 0,
-            })
-    }
-}
-
-/// `bytes` pinned on reserved huge pages, where the host's pool holds them.
-#[cfg(target_os = "linux")]
-pub(super) fn huge_tier(bytes: usize) -> Option<crate::device::Pinned> {
-    crate::device::Pinning::huge(bytes)?.lock().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn huge_tier(_bytes: usize) -> Option<crate::device::Pinned> {
-    None
-}
-
-/// A group a tap reads a host slot's planes in: its layer, its planes (of
-/// the paged planes, in a slot's order), and their spans `(offset, bytes)`
-/// of a slot.
-#[derive(Debug, Clone, Default)]
-pub struct TapGroup {
-    pub last_node: u32,
-    pub planes: Vec<usize>,
-    pub spans: Vec<(u64, u64)>,
-}
-
-/// A tap's pages of a group: the copies `(dst, src, bytes)` out to the host
-/// tier, and where each page's planes land there, page after page,
-/// `(address, bytes)`.
-#[derive(Debug, Clone, Default)]
-pub struct TapSpans {
-    pub copies: Vec<(u64, u64, usize)>,
-    pub lands: Vec<(u64, usize)>,
-}
-
 /// What [`Pools::export_kv`] hands out: the planes' regions and the shape
 /// their pages have.
 #[derive(Debug, Clone)]
@@ -450,103 +291,6 @@ impl Pools {
         Ok(u64::from(chunk) * self.chunks.layout().chunk_bytes + offset)
     }
 
-    /// Where each of `refs`, host tier slots of `shape`, lies: its chunk of
-    /// the tier (backed) and its byte offset in that chunk; and a slot's
-    /// bytes.
-    pub(super) fn tier_places(
-        &mut self,
-        shape: engine::chunk::ShapeId,
-        refs: &[u32],
-    ) -> Result<(u64, Vec<(u32, u64)>)> {
-        let kind = Self::kind_of(shape)?;
-        let facts = self.chunks.layout().shape(kind).ok_or_else(|| {
-            Fault::program(
-                "store::chunks",
-                format!("a host slot of a {} in a load that lays none", kind.name()),
-            )
-        })?;
-        let bytes = facts.slot_bytes;
-        let places: Vec<(u32, u64)> = refs.iter().map(|&slot| facts.tier_place(slot)).collect();
-        let Some(tier) = self.tier.as_mut() else {
-            return Err(Fault::Ceiling {
-                what: "chunks of the host tier",
-                need: 1,
-                have: 0,
-            });
-        };
-        if let Some(&(chunk, _)) = places.iter().find(|&&(chunk, _)| chunk >= tier.chunks()) {
-            return Err(Fault::Ceiling {
-                what: "chunks of the host tier",
-                need: u64::from(chunk) + 1,
-                have: u64::from(tier.chunks()),
-            });
-        }
-        Ok((bytes, places))
-    }
-
-    /// See `Tiers::read`: the bytes of host tier slots, shape
-    /// by shape, each laid out as its device slot. The caller has settled
-    /// every copy into them.
-    pub fn read_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-    ) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        for (shape, refs) in slots {
-            let (bytes, places) = self.tier_places(*shape, refs)?;
-            let tier = self.tier.as_mut().expect("backed above");
-            let chunk_bytes = tier.chunk_bytes();
-            for (chunk, offset) in places {
-                let len = usize::try_from(bytes).unwrap_or(usize::MAX);
-                out.extend_from_slice(tier.slice(u64::from(chunk) * chunk_bytes + offset, len)?);
-            }
-        }
-        Ok(out)
-    }
-
-    /// See `Tiers::write`: `bytes`, as [`Self::read_tier_slots`]
-    /// lays them out, into host tier slots. The caller has settled every
-    /// copy that touches them.
-    pub fn write_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> Result<()> {
-        let mut spans = Vec::new();
-        for (shape, refs) in slots {
-            let (len, places) = self.tier_places(*shape, refs)?;
-            spans.extend(places.into_iter().map(|place| (place, len)));
-        }
-        let need: u64 = spans.iter().map(|&(_, len)| len).sum();
-        if bytes.len() as u64 != need {
-            return Err(Fault::Ceiling {
-                what: "bytes of host tier slots",
-                need,
-                have: bytes.len() as u64,
-            });
-        }
-        let tier = self.tier.as_mut().expect("backed above");
-        let chunk_bytes = tier.chunk_bytes();
-        let mut from = 0usize;
-        for ((chunk, offset), len) in spans {
-            let len = usize::try_from(len).unwrap_or(usize::MAX);
-            tier.slice(u64::from(chunk) * chunk_bytes + offset, len)?
-                .copy_from_slice(&bytes[from..from + len]);
-            from += len;
-        }
-        Ok(())
-    }
-
-    /// Waits out every move between the device and the host tier still
-    /// landing: what a byte read or write of host tier slots stands behind.
-    pub fn settle_all_swaps(&mut self) -> Result<()> {
-        self.prune_swaps()?;
-        for swap in &self.swaps {
-            swap.landed.settle()?;
-        }
-        Ok(())
-    }
-
     /// The device address of slot ref `slot` of `shape`, its chunk seated
     /// for the shape: where a copy to or from a tier reads or writes it.
     pub fn slot_span(&mut self, shape: engine::chunk::ShapeId, slot: u32) -> Result<u64> {
@@ -657,7 +401,6 @@ impl Pools {
                         } else {
                             Vec::new()
                         },
-                        host: Vec::new(),
                         wide: kind != Kind::List,
                     });
                 }
@@ -769,25 +512,6 @@ impl Pools {
         Ok(())
     }
 
-    /// Seats `pages` host kv pages, each pinned a chunk at a time as a copy
-    /// first touches it ([`Shelf`]), on reserved huge pages where the host
-    /// keeps a pool that holds them. Pinning at once would hold boot for as
-    /// long as the driver takes to pin it all, and when a process dies the
-    /// driver unpins its memory under a lock every process on the host
-    /// waits on for any allocation, about 0.17 s a GiB of 4 KiB pages and a
-    /// fifth of that of huge ones.
-    pub fn seat_host(&mut self, pages: u32) {
-        let planes = self.paged_planes().into_iter().map(|(_, b)| b).collect();
-        self.host = (pages > 0).then(|| HostKv {
-            paged: Shelf::new(planes, pages),
-        });
-    }
-
-    #[must_use]
-    pub fn host_pages(&self) -> u32 {
-        self.host.as_ref().map_or(0, |host| host.paged.slots)
-    }
-
     /// Opens `dir`'s slot file for this rank with `budget` bytes of disk
     /// chunks ([`Self::disk_chunk_bytes`]), any state shape's slots in any
     /// chunk, laid out as on the device; a budget short of one chunk seats
@@ -820,98 +544,15 @@ impl Pools {
         Ok(())
     }
 
-    pub fn unseat_disk(&mut self) {
-        self.disk = None;
-    }
-
-    /// Copies whole kv pages between the device pool and the host pages,
-    /// `device[i]` with `host[i]`: on `swap`, behind what `stream` has
-    /// enqueued (the fires that wrote them), so the fires after run beside
-    /// it; one that holds its pages waits for it ([`Pools::fence_swaps`]).
-    pub fn swap_kv(
-        &mut self,
-        stream: *mut core::ffi::c_void,
-        swap: *mut core::ffi::c_void,
-        to_host: bool,
-        device: &[u32],
-        host: &[u32],
-    ) -> Result<()> {
-        let paged: Vec<(u32, u32)> = device.iter().copied().zip(host.iter().copied()).collect();
-        self.ensure_kv_pages(device)?;
-        let Some(tier) = self.host.as_mut() else {
-            return match host.first() {
-                None => Ok(()),
-                Some(_) => Err(Fault::Ceiling {
-                    what: "host kv pages",
-                    need: 1,
-                    have: 0,
-                }),
-            };
-        };
-        tier.paged.back(host.iter().copied(), "host kv pages")?;
-        let shelf = &self.host.as_ref().expect("seated above").paged;
-        let mut spans: Vec<(u64, u64, usize)> = Vec::new();
-        // A page's planes lie apart in its slot, so each is a span.
-        for (at, (plane, page_bytes)) in self.paged_planes().into_iter().enumerate() {
-            for &(d, h) in &paged {
-                let on_device = self.plane_span(plane, d, page_bytes)?;
-                let on_host = shelf.at(h, at)?;
-                let (dst, src) = if to_host {
-                    (on_host, on_device)
-                } else {
-                    (on_device, on_host)
-                };
-                spans.push((dst, src, usize::try_from(page_bytes).unwrap_or(0)));
-            }
-        }
-        if spans.is_empty() {
-            return Ok(());
-        }
-        let written = crate::device::graph::Event::new()?;
-        written.record(stream)?;
-        written.wait(swap)?;
-        crate::device::copy_batch(swap, to_host, &spans)?;
-        let landed = crate::device::graph::Event::new()?;
-        landed.record(swap)?;
-        self.swaps.push(Swap {
-            landed,
-            paged: device.to_vec(),
-            host: host.to_vec(),
-            wide: false,
-        });
-        Ok(())
-    }
-
-    /// `paged` device pages are read, and `host` slots written, on `stream`
-    /// by what it has enqueued: a fire that names one of the pages waits for
-    /// it, as for a move, and so does the host before it touches a slot.
-    pub fn hold_until(
-        &mut self,
-        stream: *mut core::ffi::c_void,
-        paged: Vec<u32>,
-        host: Vec<u32>,
-    ) -> Result<()> {
+    /// What `stream` has enqueued is a move still landing until it has run it.
+    pub fn hold_until(&mut self, stream: *mut core::ffi::c_void) -> Result<()> {
         let landed = crate::device::graph::Event::new()?;
         landed.record(stream)?;
         self.swaps.push(Swap {
             landed,
-            paged,
-            host,
+            paged: Vec::new(),
             wide: false,
         });
-        Ok(())
-    }
-
-    /// Waits, on the host, for the moves and read-outs still landing that
-    /// read or write any of the paged host `slots`: the host reads or
-    /// writes them next, and nothing else on the device touches them.
-    pub fn settle_host_slots(&mut self, slots: &[u32]) -> Result<()> {
-        self.prune_swaps()?;
-        for swap in &self.swaps {
-            if swap.host.iter().any(|slot| slots.contains(slot)) {
-                swap.landed.settle()?;
-            }
-        }
         Ok(())
     }
 
@@ -976,147 +617,6 @@ impl Pools {
         Ok(())
     }
 
-    /// How a host kv slot lays out its pages, rank by rank: each paged plane
-    /// `[token][head][dim]`, a row's keys then its values. `None` with the
-    /// compressor planes some models page beside their kv.
-    #[must_use]
-    pub fn host_kv_layout(&self, ranks: u32) -> Option<state::PageLayout> {
-        if !self.pooled.is_empty() {
-            return None;
-        }
-        let mut planes = Vec::new();
-        for shape in &self.shapes {
-            let Shape::Kv {
-                windowed: false,
-                dtype,
-                keys_width,
-                values_width,
-                head_stride,
-                ..
-            } = *shape
-            else {
-                continue;
-            };
-            for width in [keys_width, values_width] {
-                if head_stride == 0 || width % head_stride != 0 {
-                    return None;
-                }
-                planes.push(state::Plane {
-                    heads: u32::try_from(width / head_stride).ok()? * ranks,
-                    head_dim: u32::try_from(head_stride).ok()?,
-                    elem_bytes: elem_size(dtype),
-                });
-            }
-        }
-        Some(state::PageLayout {
-            ranks,
-            page_tokens: self.paging.page_size,
-            planes,
-        })
-    }
-
-    /// The cache row of each paged plane, in a host slot's order.
-    pub(super) fn paged_plane_rows(&self) -> Vec<usize> {
-        let mut rows = Vec::new();
-        for (row, shape) in self.shapes.iter().enumerate() {
-            if let Shape::Kv {
-                windowed: false,
-                values_plane,
-                ..
-            } = *shape
-            {
-                rows.extend(std::iter::repeat_n(row, values_plane + 1));
-            }
-        }
-        rows
-    }
-
-    /// How a tap reads a host slot's planes out: one group per completion node
-    /// `row_last_node` assigns to its kv rows, as `(planes, spans of a slot)`,
-    /// in execution order. `None` where a tap cannot read a group whole:
-    /// windowed rows (named by their own pages), compressor slabs, or a kv row
-    /// no node touches.
-    #[must_use]
-    pub fn tap_groups(&self, row_last_node: &[Option<u32>]) -> Option<Vec<TapGroup>> {
-        let windowed = self
-            .shapes
-            .iter()
-            .any(|shape| matches!(shape, Shape::Kv { windowed: true, .. }));
-        if windowed || !self.pooled.is_empty() {
-            return None;
-        }
-        let mut groups: std::collections::BTreeMap<u32, TapGroup> =
-            std::collections::BTreeMap::new();
-        let mut offset = 0u64;
-        for (plane, (row, (_, bytes))) in self
-            .paged_plane_rows()
-            .into_iter()
-            .zip(self.paged_planes())
-            .enumerate()
-        {
-            let last_node = (*row_last_node.get(row)?)?;
-            let group = groups.entry(last_node).or_insert_with(|| TapGroup {
-                last_node,
-                ..TapGroup::default()
-            });
-            group.planes.push(plane);
-            group.spans.push((offset, bytes));
-            offset += bytes;
-        }
-        Some(groups.into_values().collect())
-    }
-
-    /// For planes `planes`, device pages `device[i]` to host slots
-    /// `host[i]`.
-    pub fn tap_spans(
-        &mut self,
-        planes: &[usize],
-        device: &[u32],
-        host: &[u32],
-    ) -> Result<TapSpans> {
-        self.ensure_kv_pages(device)?;
-        let Some(tier) = self.host.as_mut() else {
-            return Err(Fault::Ceiling {
-                what: "host kv pages",
-                need: 1,
-                have: 0,
-            });
-        };
-        tier.paged.back(host.iter().copied(), "host kv pages")?;
-        let shelf = &self.host.as_ref().expect("seated above").paged;
-        let all = self.paged_planes();
-        let mut copies = Vec::with_capacity(planes.len() * device.len());
-        let mut lands = Vec::with_capacity(planes.len() * device.len());
-        for (&d, &h) in device.iter().zip(host) {
-            for &plane in planes {
-                let (at, bytes) = all[plane];
-                let on_host = shelf.at(h, plane)?;
-                let on_device = self.plane_span(at, d, bytes)?;
-                let len = usize::try_from(bytes).unwrap_or(0);
-                copies.push((on_host, on_device, len));
-                lands.push((on_host, len));
-            }
-        }
-        Ok(TapSpans { copies, lands })
-    }
-
-    /// Host kv slots `slots`, one after another, each its planes in order.
-    /// The caller has synchronized every copy into them.
-    pub fn read_host_kv(&mut self, slots: &[u32]) -> Result<Vec<u8>> {
-        Ok(read_shelf(self.host_shelf(slots)?, slots))
-    }
-
-    /// Writes `bytes`, as [`Self::read_host_kv`] lays them out, into host kv
-    /// slots `slots`.
-    pub fn write_host_kv(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()> {
-        write_shelf(
-            self.host_shelf(slots)?,
-            slots,
-            bytes,
-            "bytes of host kv slots",
-        )
-    }
-
     /// Reads resident device KV pages `pages` directly into canonical `ShardLayout`
     /// byte order (`NHD`, layers sorted, K plane then V plane per layer).
     pub fn read_device_kv_bytes(
@@ -1179,19 +679,5 @@ impl Pools {
             }
         }
         Ok(())
-    }
-
-    /// The host kv shelf, with the chunks holding `slots` pinned.
-    pub(super) fn host_shelf(&mut self, slots: &[u32]) -> Result<&Shelf> {
-        let what = "host kv pages";
-        let Some(host) = self.host.as_mut() else {
-            return Err(Fault::Ceiling {
-                what,
-                need: 1,
-                have: 0,
-            });
-        };
-        host.paged.back(slots.iter().copied(), what)?;
-        Ok(&host.paged)
     }
 }

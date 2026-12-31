@@ -32,7 +32,6 @@ fn two_computed_halves_interleave_a_block_at_a_time() {
             TensorContract::new("up", half(3.0), vec![2, 4], f32_raw()).internal(),
             TensorContract::new("joined", joined, vec![2, 8], f32_raw()),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");

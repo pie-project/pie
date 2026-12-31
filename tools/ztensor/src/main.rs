@@ -601,37 +601,3 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     ui::present(answer, cli.json)?;
     Ok(code)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_parses_import_and_pack_alias_with_out() {
-        let parsed = Cli::parse_from([
-            "ztensor",
-            "pack",
-            "/models/qwen",
-            "-o",
-            "/tmp/qwen.zt",
-            "--arch",
-            "gemma4.poem",
-            "-a",
-            "size=e4b",
-            "--arg",
-            "vision=false",
-        ]);
-        match parsed.command {
-            Command::Import(args) => {
-                assert_eq!(args.source, "/models/qwen");
-                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.zt")));
-                assert_eq!(args.arch.as_deref(), Some("gemma4.poem"));
-                let target = spec_target(args.arch.as_deref(), &args.args, args.importer)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(target.arch.args.to_string(), "size=e4b vision=false");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-}

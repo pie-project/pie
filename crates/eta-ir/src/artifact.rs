@@ -1,10 +1,9 @@
 //! Pure value types representing compiled ETA guest-program artifacts
-//! (`LibraryForms`, `LaunchPackage`, `EmittedKernel`, `RegionAnalysis`).
+//! (`LibraryForms`, `LaunchPackage`, `EmittedKernel`).
 //!
 //! Hosted in the leaf `eta-ir` crate so `crates/engine` carries the full
 //! guest-program wire contract without depending on `crates/eta-compiler`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -104,11 +103,8 @@ pub struct FaultClass {
 #[repr(u32)]
 pub enum KernelKind {
     #[default]
-    Singleton = 0,
     Fused = 1,
     Grouped = 2,
-    Readiness = 3,
-    Commit = 4,
     Streamed = 5,
 }
 
@@ -123,29 +119,7 @@ pub struct EmittedKernel {
     /// registration's, an engine's compile).
     pub source: Arc<str>,
     pub error: String,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub steps: Vec<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DirectArgmax {
-    pub node: u32,
-    pub source_value: u32,
-    /// The slot of the output it scans in its lane's table.
-    pub output: u16,
-    pub requires_single_row: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct RegionAnalysis {
-    pub stage_index: u32,
-    pub region_index: u32,
-    pub second_party_supported: bool,
-    pub generated_valid: bool,
-    pub direct_argmax: Vec<DirectArgmax>,
-    pub skipped: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -168,7 +142,6 @@ pub struct LaunchValue {
     pub dtype: Dtype,
     /// The output it reads, by name.
     pub output: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub lane: u32,
     pub channel: ChannelIndex,
     pub literal_bits: u32,
@@ -356,17 +329,11 @@ pub struct LaunchRegion {
     pub inputs: Vec<u32>,
     pub outputs: Vec<u32>,
     pub sinks: Vec<LaunchPut>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub row_value: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub spent: Vec<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub row_alias: Option<u64>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub order: Vec<u32>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub splits_rows: bool,
-    #[cfg_attr(feature = "serde", serde(default = "one"))]
     pub phases: u32,
     /// Values its kernels read in scratch past its inputs: the per-row and
     /// single values the chains it reads where they lie are computed from,
@@ -375,11 +342,6 @@ pub struct LaunchRegion {
     /// The reductions its streams fold as they read their rows, keeping
     /// only their second level's words ([`reduction_floats`]).
     pub folds: Vec<u32>,
-}
-
-#[cfg(feature = "serde")]
-fn one() -> u32 {
-    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,7 +391,6 @@ pub struct LaunchStagePlan {
     pub value_map: Vec<u32>,
     pub channel_bindings: Vec<u32>,
     pub names: Vec<String>,
-    pub singleton: Vec<LaunchRegion>,
     pub fused: Vec<LaunchRegion>,
     pub used_extents: Vec<SymbolicExtent>,
     pub channel_rules: Vec<LaunchChannelRule>,
@@ -523,46 +484,7 @@ pub struct LaunchPackage {
     pub fault_classes: Vec<FaultClass>,
 }
 
-/// The words an engine with no `bf16` guest dtype refuses a program by.
-pub const NO_BF16: &str = "this engine has no bf16 guest dtype";
-
 impl LaunchPackage {
-    /// Whether the program takes the bf16 guest work.
-    #[must_use]
-    pub fn stores_bf16(&self) -> bool {
-        self.plans
-            .iter()
-            .flat_map(|plan| &plan.ops)
-            .any(|op| op.tag == tags::GUMBEL_ARGMAX)
-            || self.values.iter().any(|value| value.dtype == Dtype::Bf16)
-            || self
-                .plans
-                .iter()
-                .flat_map(|plan| &plan.value_types)
-                .any(|value| value.dtype == Dtype::Bf16)
-            || self
-                .channels
-                .iter()
-                .any(|channel| channel.dtype == ChanDType::Concrete(Dtype::Bf16))
-            || self
-                .ports
-                .iter()
-                .any(|port| port.const_dtype == Dtype::Bf16)
-    }
-
-    /// The refusal of an engine with no `bf16` guest dtype.
-    pub fn refuse_bf16(&self) -> Result<(), String> {
-        if self.stores_bf16() {
-            Err(format!(
-                "{NO_BF16}: the program stores a bf16 value or draws with gumbel_argmax \
-                 (vocab-sized guest intermediates are bf16 by default), and this engine runs \
-                 it once its guest runtime has both"
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
     #[must_use]
     pub fn plan_local(&self, global: u32) -> Option<(usize, Option<u32>)> {
         let mut base = 0u32;

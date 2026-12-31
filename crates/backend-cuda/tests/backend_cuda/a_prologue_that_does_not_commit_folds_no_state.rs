@@ -5,35 +5,25 @@
 //! the row its gate refused, as the eager walk does. The step after reads
 //! the state as if the refused step never ran.
 
+use crate::common::Weights;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use backend_cuda::serve::{Attached, Done, StepView};
-use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
-use engine::ProgramRegistration;
+use backend_cuda::{Graphs, Lane, Seated, Shell};
 use engine::frame::Shell as FrameShell;
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
-use poem_compiler::Budget;
+use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, ops};
 use poem_compiler::testing;
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::micro::{self, CONTEXT, HEAD_DIM, HEADS, PAGE, VOCAB, WIDTH, w};
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const SM_SCALE: f32 = 0.125;
 const TAPS: u32 = 4;
-const KV_ROW: &str = "kv";
 const CONV_ROW: &str = "conv";
-const PAGE: u32 = 16;
 const PROMPT: u32 = 24;
 /// The refused step, the folding twin and the step that reads them.
 const SLOTS: u32 = 3;
@@ -46,59 +36,20 @@ struct Micro;
 impl ForwardHybrid for Micro {
     fn states(&self) -> StateRows {
         let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
+        micro::kv(&mut spec, HEADS, HEAD_DIM);
         spec.state(CONV_ROW, [u64::from(TAPS), WIDTH], Dtype::Bf16);
         spec
     }
 
     fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
         let table = w("embed", u64::from(VOCAB), WIDTH);
         let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let c = ops::ssm::causal_conv1d_dilated(
-            &x,
-            &w("conv", WIDTH, u64::from(TAPS)),
-            None,
-            inputs.state(CONV_ROW),
-            TAPS,
-            1,
-        );
-        let q = ops::linear::matmul(&c, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&c, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&c, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, SM_SCALE, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
+        let taps = w("conv", WIDTH, u64::from(TAPS));
+        let state = inputs.state(CONV_ROW);
+        let c = ops::ssm::causal_conv1d_dilated(&x, &taps, None, state, TAPS, 1);
+        let h = micro::attended(&inputs, &c, false);
+        poem::output("logits", &ops::linear::lm_head(&h, &table), None);
     }
-}
-
-fn shell(trace: poem::Trace, path: &Path, graphs: Graphs) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((graphs, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(trace, &contract, path, Budget::new(1, 64), 256, SLOTS)
-    })
-    .expect("the shell loads");
-    for slot in 0..SLOTS {
-        shell.open(slot).expect("a slot opens");
-    }
-    shell
 }
 
 /// A prologue taking from a host-written channel nothing was published on:
@@ -126,43 +77,19 @@ fn refusing_prologue() -> TraceContainer {
 
 fn bind(shell: &mut Shell) -> engine::InstanceId {
     let bound = crate::bound::logits(refusing_prologue(), VOCAB).expect("the prologue binds");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
-        .register_program(&ProgramRegistration {
-            program_hash: 0x9a7e,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(&bound, 0x9a7e))
         .expect("the program registers");
     let count = bound.container.channels.len();
     let ids: Vec<engine::ChannelId> = (1..=count as u64).map(engine::ChannelId).collect();
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
-    let slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
+    let mut guest = crate::guest::Guest::in_shell(shell);
     let extents = Extents {
         row_count: 1,
         sampled_rows: 1,
         query_len: 1,
         ..Extents::default()
     };
-    let (scratch, pair) = guest.places(
-        (program, extents),
-        &shell
-            .guest_state(program, extents)
-            .expect("the program's guest state"),
-    );
+    let seat = guest.seat(shell, program, extents, |_| false);
     shell
         .bind_program(
             program,
@@ -172,14 +99,7 @@ fn bind(shell: &mut Shell) -> engine::InstanceId {
             PortMask::NONE,
             &vec![None; count],
             &ids,
-            backend_cuda::program::Slots {
-                instance_chunks: None,
-                instance: slots.0,
-                rings: slots.1,
-                scratch,
-                pair,
-                pair_generation: 0,
-            },
+            seat,
         )
         .expect("the instance binds")
 }
@@ -242,7 +162,7 @@ fn fire(
 /// it; each then decodes the same token at the same place. What slot 0 and
 /// slot 2 answer, and what slot 1 answers apart.
 fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
-    let mut shell = shell(trace.clone(), path, graphs);
+    let mut shell = micro::load(trace, path, (1, 64), CONTEXT, SLOTS, micro::pinned(graphs));
     let instance = bind(&mut shell);
     let prompt: Vec<u32> = (0..PROMPT).map(|t| (t * 7 + 11) % VOCAB).collect();
     for slot in 0..SLOTS {

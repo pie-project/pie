@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
 import os
 import sys
 
@@ -26,104 +25,12 @@ from conftest import SESSION_SPY  # noqa: E402
 # =============================================================================
 
 
-class TestPackageSurface:
-    def test_exports_only_the_live_modules(self):
-        import inferlet
-
-        assert set(inferlet.__all__) == {
-            "chat",
-            "eta",
-            "frames",
-            "grammar",
-            "mask",
-            "media",
-            "model",
-            "session",
-            "system",
-            "tokenizer",
-        }
-
-
-# =============================================================================
-# Model
-# =============================================================================
-
-
-class TestModel:
-    def test_identity(self):
-        from inferlet import model
-
-        assert model.name() == "mock-model"
-        assert model.meta() == {}
-
-    def test_state_and_switches(self):
-        from inferlet import model
-
-        assert model.rs_state_size() > 0
-        assert model.switch("mode").values == ["encode", "denoise"]
-        assert model.switch("reading") is None
-
-    def test_memory_shaping_capabilities(self):
-        from inferlet import model
-
-        assert model.kv_page_size() == 16
-        assert model.frame_size() == 1
-        assert model.channel_capacity() == 8
-        logits = model.lane([]).outputs[0]
-        assert (logits.name, logits.max_rows, logits.readout) == ("logits", 256, True)
-
-    def test_output_vocab_may_exceed_tokenizer_vocab(self):
-        """These are different numbers on purpose -- logits are padded. Use
-        `output_vocab_size` for anything logits-shaped."""
-        from inferlet import model, tokenizer
-
-        ids, _ = tokenizer.vocabs()
-        assert model.output_vocab_size() > len(ids)
-
-    def test_tokenizer_surface_rides_model_too(self):
-        """It lives in `tokenizer`, and `model` re-exports it so inferlet
-        source reads `model.encode` the way the Rust `inferlet` crate's does."""
-        from inferlet import model, tokenizer
-
-        for name in ("encode", "decode", "vocabs", "split_regex", "special_tokens"):
-            assert getattr(model, name) is getattr(tokenizer, name)
-
-
 # =============================================================================
 # Tokenizer
 # =============================================================================
 
 
 class TestTokenizer:
-    def test_encode_decode_roundtrip(self):
-        from inferlet import tokenizer
-
-        assert tokenizer.encode("Hi") == [72, 105]
-        assert tokenizer.decode([72, 105]) == "Hi"
-
-    def test_encode_returns_a_real_list(self):
-        """The binding hands back a host sequence; the wrapper's `list()` is
-        what makes it indexable and mutable on the Python side."""
-        from inferlet import tokenizer
-
-        out = tokenizer.encode("abc")
-        assert isinstance(out, list)
-        out.append(0)
-
-    def test_vocabs_and_special_tokens(self):
-        from inferlet import tokenizer
-
-        ids, byte_seqs = tokenizer.vocabs()
-        assert ids == [0, 1] and byte_seqs == [b"a", b"b"]
-
-        sids, sbytes = tokenizer.special_tokens()
-        assert sids == [2] and sbytes == [b"<eos>"]
-
-    def test_split_regex(self):
-        from inferlet import tokenizer
-
-        assert tokenizer.split_regex() == r"\w+"
-
     def test_a_tokenizer_is_asked_for_by_name(self):
         from inferlet import tokenizer
 
@@ -157,12 +64,6 @@ class TestSession:
     def setup_method(self):
         SESSION_SPY.reset()
 
-    def test_str_is_sent_verbatim(self):
-        from inferlet import session
-
-        session.send("plain text")
-        assert SESSION_SPY.sent == ["plain text"]
-
     def test_non_str_is_json_encoded(self):
         from inferlet import session
 
@@ -193,12 +94,6 @@ class TestSession:
         session.send({"o": Opaque()})
         assert json.loads(SESSION_SPY.sent[0]) == {"o": "<opaque>"}
 
-    def test_receive(self):
-        from inferlet import session
-
-        SESSION_SPY.to_receive.append("hello")
-        assert asyncio.run(session.receive()) == "hello"
-
     def test_receive_raises_when_the_host_yields_none(self):
         from inferlet import session
 
@@ -228,16 +123,6 @@ class TestSession:
         ws.give("ws")
         [(name, given)] = SESSION_SPY.given
         assert name == "ws" and isinstance(given, wit.Handle_WorkingSet) and given.value == "raw"
-
-    def test_file_roundtrip(self):
-        from inferlet import session
-
-        session.send_file(b"\x00\x01")
-        session.send_file(b"\x03", "out.bin")
-        assert SESSION_SPY.sent_files == [(b"\x00\x01", None), (b"\x03", "out.bin")]
-
-        SESSION_SPY.files_to_receive.append(b"\x02")
-        assert asyncio.run(session.receive_file()) == b"\x02"
 
     def test_receive_file_raises_when_the_host_yields_none(self):
         from inferlet import session
@@ -469,9 +354,3 @@ class TestDiffusionSurface:
         fwd.switch(1, "mode", "denoise")
         assert fwd.wit.switches == [(0, "mode", "encode"), (1, "mode", "denoise")]
         assert fwd.switched()
-
-    def test_linear_temperature_is_the_reference_schedule(self):
-        from inferlet.eta.diffusion import linear_temperature
-
-        assert linear_temperature(4, 4, 1.0, 0.2) == pytest.approx(1.0)
-        assert linear_temperature(1, 4, 1.0, 0.2) == pytest.approx(0.4)

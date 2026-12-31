@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A ranking takes the greatest scores, the earliest of equal ones, both zeros
 //! equal and a NaN never, names them ascending and leaves -1 past them
 //! (`index_pick`).
@@ -14,11 +13,10 @@ const KEEP: usize = 3;
 
 #[test]
 fn tied_keys_fill_the_index_budget_by_index() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     const NAN: f32 = f32::NAN;
     let rows: [(&[f32], [i32; KEEP]); 8] = [
         (&[3.0, 0.0, 0.0, 0.0, 0.0], [0, 1, 2]),

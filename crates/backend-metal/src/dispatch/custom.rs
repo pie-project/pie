@@ -2,59 +2,6 @@ use poem_exec::{DispatchFused, KernelError};
 
 use crate::run::Run;
 
-/// The cover symbols this backend's dispatch turns away: every one but the
-/// ones a built-in `kernels/metal` manifest launches or an arm below fires.
-#[allow(dead_code)]
-pub(crate) fn refuses_symbol(symbol: &str) -> bool {
-    let manifest = crate::specs().iter().any(|spec| {
-        spec.symbol == symbol && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
-    });
-    !manifest && !fires_symbol(symbol)
-}
-
-/// The cover symbols an arm of [`DispatchFused::cover`] fires.
-pub(crate) fn fires_symbol(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "fused.matmul_swiglu_matmul"
-            | "fused.residual_add_rmsnorm"
-            | "fused.softcap"
-            | "fused.mla_latents"
-            | "fused.mla_latents_rope"
-            | "fused.hc_mix"
-            | "fused.hc_inject"
-            | "fused.clamp"
-            | "fused.standardize"
-            | "fused.snake"
-            | "fused.ple_gate"
-            | "fused.hc_rmsnorm_f32"
-            | "fused.hc_gates"
-            | "fused.hc_collapse"
-            | "fused.hc_fold"
-            | "fused.merge_lse"
-            | "fused.index_layernorm_rope"
-            | "fused.index_rope"
-            | "fused.gate_sigmoid_mul"
-            | "fused.hadamard"
-            | "fused.relu2"
-            | "fused.moe_sigmoid_gate_add"
-            | "fused.modulate"
-            | "fused.moe_bias_sum"
-            | "fused.add_bias"
-            | "fused.gdn_gates"
-            | "fused.residual_add"
-            | "fused.glu"
-            | "fused.layernorm"
-            | "fused.rmsnorm_gated"
-            | "fused.rmsnorm"
-            | "fused.norm_gate"
-            | "fused.res_blend"
-            // Inkling 2's, fired by their manifest launches.
-            | "fused.l2_clip"
-            | "fused.message_mix"
-    )
-}
-
 impl DispatchFused for Run<'_> {
     fn cover(
         &mut self,

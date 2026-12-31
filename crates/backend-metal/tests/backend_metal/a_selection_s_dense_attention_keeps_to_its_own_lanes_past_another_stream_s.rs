@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `attn.dense` over one stream's lanes, where another stream's lane comes
 //! first in the fire: the selection's lane bounds count its rows packed, so
 //! its rows are packed, read between them, and laid back where the fire has
@@ -57,11 +55,9 @@ impl ForwardHybrid for Attending {
 
 #[test]
 fn a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-{NAME}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");

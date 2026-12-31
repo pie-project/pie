@@ -387,10 +387,6 @@ pub struct Lane {
     /// committed.
     #[serde(default)]
     pub reports: u64,
-    /// Pages of this lane's to read out as the fire computes them; only to
-    /// an engine that taps ([`crate::Taps::groups`]).
-    #[serde(default)]
-    pub tap: Option<Tap>,
     /// The lane's slot refs of the kv list, of the window buffer
     /// ([`crate::SlotRole::WindowBuffer`]) and of each window list, in token
     /// order, by the shapes of the engine's [`crate::chunk::ChunkFacts`]
@@ -443,16 +439,6 @@ pub struct Lane {
     /// lane's too; no two name the same `dst`.
     #[serde(default)]
     pub slot_copies: Vec<(ShapeId, Vec<[u32; 2]>)>,
-}
-
-/// Pool pages `pages[i]` read into host kv slots `slots[i]` as the fire
-/// writes them, a group of their planes at a time (a layer's), each group
-/// told to the engine's tap sink under `tag` as it lands.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tap {
-    pub tag: u64,
-    pub pages: Vec<u32>,
-    pub slots: Vec<u32>,
 }
 
 /// The channel a lane feeds guest input `id` from.
@@ -706,99 +692,6 @@ impl Lane {
                 }
                 self.validate_slot_bounds(facts, shape, refs, false)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Checks the lane's slot refs against the engine's chunks: each shape
-    /// stated, of the kind its table says, each piece of a fixed shape
-    /// named, every ref inside the pool (or the shape's pinned run) and off
-    /// the reserved chunks, but a window list's null ref 0 in its table; a
-    /// lane's windowed layers stated exactly where the engine states them,
-    /// its window buffer's base on a slot's first row.
-    pub fn validate_chunks(&self, facts: &ChunkFacts) -> Result<()> {
-        self.validate_snapshot_chunks(facts)?;
-        match (&self.window, facts.window_buffer()) {
-            (Some(_), None) => {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} states windowed layers the engine does not state",
-                    self.slot
-                )));
-            }
-            // (one whose class reads no windowed layer names no record)
-            (None, Some(_)) if !self.kv_less && self.record != LaneRecord::Null => {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} states no window fold on a load with windowed layers",
-                    self.slot
-                )));
-            }
-            (Some(window), Some(shape)) => {
-                if let SlotKind::List { tokens, .. } = shape.kind
-                    && !window.base.is_multiple_of(tokens)
-                {
-                    return Err(Error::Invalid(format!(
-                        "lane in slot {} starts its window buffer at row {}, inside a slot \
-                         of {tokens} rows",
-                        self.slot, window.base
-                    )));
-                }
-            }
-            _ => {}
-        }
-        for (id, pieces) in self.record.pieces() {
-            if let Some(SlotKind::Fixed { pieces: stated }) = facts.shape(*id).map(|s| s.kind)
-                && pieces.len() != stated as usize
-            {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} names {} piece(s) of fixed shape {id}, which has {stated}",
-                    self.slot,
-                    pieces.len()
-                )));
-            }
-        }
-        let fixed: Vec<(ShapeId, Vec<u32>)> = self
-            .record
-            .pieces()
-            .iter()
-            .map(|(shape, pieces)| (*shape, pieces.iter().flatten().copied().collect()))
-            .collect();
-        let copies: Vec<(ShapeId, Vec<u32>)> = self
-            .slot_copies
-            .iter()
-            .map(|(shape, pairs)| (*shape, pairs.iter().flatten().copied().collect()))
-            .collect();
-        // Each shape's refs, whether they are fixed pieces, and whether a
-        // null ref 0 may stand among them (a window list's table).
-        let refs = self
-            .tables
-            .iter()
-            .map(|(shape, refs)| (*shape, refs.as_slice(), false, true))
-            .chain(
-                copies
-                    .iter()
-                    .map(|(shape, refs)| (*shape, refs.as_slice(), false, false)),
-            )
-            .chain(
-                fixed
-                    .iter()
-                    .map(|(shape, refs)| (*shape, refs.as_slice(), true, false)),
-            );
-        for (id, refs, fixed, table) in refs {
-            let Some(shape) = facts.shape(id) else {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} names shape {id}, which the engine does not state",
-                    self.slot
-                )));
-            };
-            if fixed == shape.kind.per_token() {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} names {:?} shape {id} as {}",
-                    self.slot,
-                    shape.kind,
-                    if fixed { "fixed" } else { "a table" }
-                )));
-            }
-            self.validate_slot_bounds(facts, shape, refs, table && shape.kind.window().is_some())?;
         }
         Ok(())
     }

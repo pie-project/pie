@@ -2,7 +2,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::api::DeviceBoot;
-use crate::encode::Mark;
 use backend_gpu::Owner;
 use backend_gpu::error::{Fault, Result};
 
@@ -980,12 +979,6 @@ impl Context {
         0
     }
 
-    /// Whether [`Context::outside`] is measured: never under wgpu.
-    #[must_use]
-    pub fn measures_outside(&self) -> bool {
-        false
-    }
-
     /// The most workgroups one dispatch launches on each axis.
     #[must_use]
     pub fn max_groups(&self) -> [u32; 3] {
@@ -1671,7 +1664,6 @@ impl Frame {
                 why: format!("copy of {len} bytes at {source_at} -> {into_at} is not 4-aligned"),
             });
         }
-        crate::encode::record_copy();
         let (from, to) = (&source.slab().buffer, &into.slab().buffer);
         if from != to {
             return self.encode(|encoder| {
@@ -1891,12 +1883,9 @@ impl Frame {
                 );
             }
         }
-        let started = Mark::now();
         let finished = encoder.finish();
-        crate::encode::record_read_phase(0, started.ns());
         self.submit_held();
         let index = core.submit(finished);
-        crate::encode::record_submit(started.ns(), 0);
         // What the frame staged through goes back to the load's stock now,
         // submitted, not when its work completes: the queue runs what any
         // frame writes or dispatches after this one's (WebGPU's queue
@@ -1928,13 +1917,13 @@ impl Frame {
     }
 
     pub fn commit_timed(mut self) -> Result<f64> {
-        let started = Mark::now();
+        let started = super::host::Instant::now();
         self.submit()?;
         Pending {
             inner: Arc::clone(&self.inner),
         }
         .wait()?;
-        Ok(started.secs())
+        Ok(started.elapsed().as_secs_f64())
     }
 
     /// Submits and waits: the device's time between the two timestamps a
@@ -2107,7 +2096,6 @@ impl Pending {
             (core.poller).work_done(&core.queue, move || landed.notify(()));
             done.park("Pending::wait")?;
         }
-        crate::encode::record_wait_call();
         self.inner.harvest();
         self.inner.refused()
     }

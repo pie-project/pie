@@ -8,7 +8,7 @@ use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::plan::Device;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -161,8 +161,8 @@ pub fn ragged(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     let half = dtype_dispatch!(OP, q.dtype, { Bf16 => false, F16 => true, F32 => false });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
-    debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
+    reads(OP, "`v`", v.dtype, q.dtype)?;
     if head_dim == 0 || head_dim > MAX_GENERAL_HEAD_DIM {
         return Err(refuse(
             OP,

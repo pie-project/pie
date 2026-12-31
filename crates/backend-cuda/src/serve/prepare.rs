@@ -388,13 +388,6 @@ impl Shell {
         } = step;
         let arming = self.arming;
         let copies = self.copies;
-        let tapped = lanes.iter().any(|seated| seated.tap.is_some());
-        if tapped && (arming || !self.taps_kv()) {
-            return Err(Fault::Unsupported(
-                "a lane asks for a tap, and this load reads no layer out as it goes".to_string(),
-            ));
-        }
-
         for (index, attached) in attachments.iter().enumerate() {
             if attached.lane as usize >= lanes.len() {
                 return Err(Fault::program(
@@ -2640,8 +2633,6 @@ impl Shell {
             (Vec::new().into(), true)
         };
         super::btrace::mark("segmentation");
-        // A tapped fire is walked, so the walk can mark where each layer
-        // ends on the stream.
         let snapshots_fit = snapshots.rows.len() <= crate::store::rs::SNAPSHOTS as usize;
         // Pure-adapted classes (`adapter_only`) live in `tiers.plain` and replay
         // captured CUDA graph bodies; only compound adapted classes outside
@@ -2678,7 +2669,6 @@ impl Shell {
         let bodied = records_bodies
             && !self.size_force_eager
             && !stated_eager
-            && !tapped
             && snapshots_fit
             && world
             && !self.cache.body_refused(&key)
@@ -2770,9 +2760,7 @@ impl Shell {
         let unbodied =
             (records_bodies && !arming && !stated_eager && !(bodied && readouts_fit && lanes_fit))
                 .then(|| {
-                    let why = if tapped {
-                        "it is tapped"
-                    } else if !snapshots_fit {
+                    let why = if !snapshots_fit {
                         "it takes more snapshots than a body holds"
                     } else if !world {
                         "its expert group is not whole"

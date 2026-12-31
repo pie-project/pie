@@ -1,5 +1,5 @@
 # Metal Sampling Kernel Manifest (`kernels/metal/sampling/sampling.poem`).
-# Direct Tier-1 primitive dispatch for `sampling.argmax` and `sampling.top_k`,
+# Primitive dispatch for `sampling.argmax` and `sampling.top_k`,
 # aligned 1:1 with `[[host_name]]` entrypoints and `[[buffer(0..N-1)]]` layouts
 # in `kernels/metal/sampling/`.
 

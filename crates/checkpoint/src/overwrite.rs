@@ -251,7 +251,6 @@ fn split(
         let found = joined
             .filter(|_| {
                 tensor.visibility.is_public()
-                    && contract.groups.is_empty()
                     && tensor.scales.is_none()
                     && tensor.zero_points.is_none()
                     && !produced.contains(tensor.name.as_str())
@@ -266,7 +265,6 @@ fn split(
     let rest = ModelContract {
         alignment: contract.alignment,
         tensors: rest,
-        groups: contract.groups.clone(),
         factors: contract.factors.clone(),
     };
     (verbatim, rest)

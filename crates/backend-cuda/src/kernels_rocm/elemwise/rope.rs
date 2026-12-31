@@ -3,7 +3,7 @@
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -53,7 +53,7 @@ pub fn full(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     let t = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
     positions_stream(OP, positions, q);
     let num_q_heads = q_heads(OP, q.width, head_dim)?;
     let num_kv_heads = heads(OP, k.width, head_dim)?;
@@ -113,7 +113,7 @@ pub fn partial(
     span: u32,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
     positions_stream(OP, positions, q);
     rope_partial(
         ctx, OP, *q, *k, positions, rotary_dim, head_dim, theta, span,
@@ -234,7 +234,7 @@ pub fn yarn(
     } = r;
     const OP: &str = "elemwise.rope";
     let t = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
     positions_stream(OP, positions, q);
     nonzero(
         OP,
@@ -572,7 +572,7 @@ fn fire_mrope(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     let t = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
 
     nonzero(OP, "the head width this rotation states", head_dim)?;
     if !head_dim.is_multiple_of(2) {

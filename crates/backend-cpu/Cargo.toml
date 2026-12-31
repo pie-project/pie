@@ -15,7 +15,6 @@ path = "src/lib.rs"
 
 [dependencies]
 engine = { path = "../engine" }
-eta-compiler = { path = "../eta-compiler" }
 eta-exec = { path = "../eta-exec" }
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
@@ -37,7 +36,6 @@ transport = { path = "../transport", features = ["tcp"] }
 checkpoint = { path = "../checkpoint", features = ["import"] }
 poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
-serde_json = "1"
 shard = { path = "../shard" }
 
 [lints]

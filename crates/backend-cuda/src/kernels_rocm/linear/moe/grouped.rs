@@ -333,20 +333,12 @@ pub(super) fn select_grouped(
 ) -> Result<(), Error> {
     let ordered = route_order(ctx, op, routes, fan, experts, group_routes(fan, experts))?;
     let act_div = if fan.by_token { fan.top_k } else { 1 };
-    select_grouped_launch(ctx, op, x, bank, y, experts, &ordered, act_div, 0, table)
+    grouped_launch(ctx, op, x, bank, y, experts, &ordered, act_div, table)
 }
-
-/// The grouped legs' row layouts (`SORTED` of the kernels): the activation's
-/// rows already in expert order (route i of the ordering at row i), and the
-/// products landed in expert order; otherwise each is by route.
-#[cfg(feature = "rocm")]
-pub(super) const SORT_ACT: u32 = 1;
-#[cfg(feature = "rocm")]
-pub(super) const SORT_OUT: u32 = 2;
 
 /// The grouped dense leg over an ordering already made.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn select_grouped_launch(
+fn grouped_launch(
     ctx: &Ctx,
     op: &'static str,
     x: Tensor,
@@ -355,47 +347,17 @@ pub(super) fn select_grouped_launch(
     experts: u32,
     ordered: &RouteOrder,
     act_div: i32,
-    sorted: u32,
-    table: ExpertTable,
-) -> Result<(), Error> {
-    grouped_launch(
-        ctx, op, x, bank, y, experts, ordered, act_div, sorted, None, table,
-    )
-}
-
-/// [`select_grouped_launch`]; with `glu` (the swiglu's clamp, if any) over a
-/// packed [gate | up] bank of 2·`y.width` rows on the tall block (which must
-/// take it), landing the swiglu's rows.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn grouped_launch(
-    ctx: &Ctx,
-    op: &'static str,
-    x: Tensor,
-    bank: Tensor,
-    y: &mut Tensor,
-    experts: u32,
-    ordered: &RouteOrder,
-    act_div: i32,
-    sorted: u32,
-    glu: Option<Option<f32>>,
     table: ExpertTable,
 ) -> Result<(), Error> {
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     let k = stated(op, x.width)?;
-    let rows =
-        nonzero(op, "N, the bank's output width", y.width)? * if glu.is_some() { 2 } else { 1 };
+    let rows = nonzero(op, "N, the bank's output width", y.width)?;
     let n = stated(op, rows)?;
     let tall = takes_tall(ordered, rows, x.width);
-    debug_assert!(tall || glu.is_none(), "a GLU launch takes the tall block");
-    let (glu_kind, limit) = match glu {
-        None => (0, 0.0),
-        Some(None) => (1, 0.0),
-        Some(Some(limit)) => (2, limit),
-    };
     let (entry, launch) = if tall {
         (
             format!(
-                "::pie::linear::moe_matmul_select_grouped_tall<{t}, ::pie::i32({}), ::pie::i32(4), ::pie::i32(8), ::pie::i32({sorted}), ::pie::i32({glu_kind})>",
+                "::pie::linear::moe_matmul_select_grouped_tall<{t}, ::pie::i32({}), ::pie::i32(4), ::pie::i32(8), ::pie::i32(0), ::pie::i32(0)>",
                 ordered.routes
             ),
             Launch::grid([ordered.work_cap, rows / TALL_ROWS, 1], [64 * 8, 1, 1]),
@@ -403,7 +365,7 @@ pub(super) fn grouped_launch(
     } else {
         (
             format!(
-                "::pie::linear::moe_matmul_select_grouped<{t}, ::pie::i32({}), ::pie::i32({sorted})>",
+                "::pie::linear::moe_matmul_select_grouped<{t}, ::pie::i32({}), ::pie::i32(0)>",
                 ordered.routes
             ),
             group_launch(ordered.work_cap, ordered.routes, y.width),
@@ -427,7 +389,7 @@ pub(super) fn grouped_launch(
             ArgValue::Ptr(table.hits),
         ]
         .into_iter()
-        .chain(tall.then(|| limit.arg()))
+        .chain(tall.then(|| 0f32.arg()))
         .collect::<Vec<_>>(),
     )
 }
@@ -439,148 +401,4 @@ pub(super) fn grouped_launch(
 /// short one ran no faster in the serve).
 pub(super) const fn takes_tall(ordered: &RouteOrder, rows: u32, k: u32) -> bool {
     ordered.routes == GROUP_ROUTES_WIDE && rows.is_multiple_of(TALL_ROWS) && k >= TALL_MIN_K
-}
-
-/// The routed MLP with its routes kept in expert order between the two
-/// matmuls: one route ordering, the gate-up leg reading the tokens' rows by
-/// route and landing its products in expert order, the swiglu over those
-/// rows, the down leg reading them in that order and landing its products by
-/// route for the weighted fold. Against the four steps it skips the gate-up
-/// products' and the activation's walks by route (and a second ordering).
-/// Taken from `kernel.moe.ordered_from` routes an expert, a device profile
-/// decision.
-#[cfg(feature = "rocm")]
-pub(super) mod ordered {
-    use super::{
-        FILE, SORT_ACT, SORT_OUT, Selected, dense_experts, group_routes, grouped_launch,
-        grouped_worth, route_order, select_grouped_launch, selected, takes_tall, weighted_sum,
-    };
-    use crate::kernels_cuda::error::Error;
-    use crate::kernels_cuda::jit::{
-        Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, stated,
-    };
-    use crate::kernels_cuda::tensor::Tensor;
-
-    /// The routed swiglu MLP in expert order, when both legs are the grouped
-    /// dense ones and an expert averages `kernel.moe.ordered_from` routes or
-    /// more (0: never). Whether it ran.
-    pub(in crate::kernels_cuda::linear::moe) fn mlp(
-        ctx: &Ctx,
-        op: &'static str,
-        p: &super::RoutedMlp,
-        y: &mut Tensor,
-    ) -> Result<bool, Error> {
-        let (x, i) = (p.x, p.intermediate);
-        let fan = selected(op, x, p.routes, &p.packed)?;
-        let (Some(experts), Some(down_experts)) = (
-            grouped_worth(ctx, x, p.gate_up, &p.packed, &fan, p.gate_up_experts),
-            dense_experts(p.h, p.down, &p.routed, p.down_experts),
-        ) else {
-            return Ok(false);
-        };
-        let hidden = y.width;
-        if experts != down_experts
-            || p.packed.width != 2 * i
-            || p.routed.width != hidden
-            || ![x.width, i, hidden].iter().all(|w| w.is_multiple_of(8))
-        {
-            return Ok(false);
-        }
-        let from = ctx.tuning().moe_ordered_from();
-        if from == 0 || fan.route_count / experts < from {
-            return Ok(false);
-        }
-        pipeline(ctx, op, p, &fan, experts, y)?;
-        Ok(true)
-    }
-
-    fn pipeline(
-        ctx: &Ctx,
-        op: &'static str,
-        p: &super::RoutedMlp,
-        fan: &Selected,
-        experts: u32,
-        y: &mut Tensor,
-    ) -> Result<(), Error> {
-        let (x, i) = (p.x, p.intermediate);
-        let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-        let rows = fan.route_count as usize;
-        let elem = 2usize;
-        let h = ctx.scratch_stream(op, "linear.moe_ordered_h", rows * i as usize * elem)? as usize
-            as u64;
-        let ordered = route_order(ctx, op, p.routes, fan, experts, group_routes(fan, experts))?;
-        let act_div = if fan.by_token { fan.top_k } else { 1 };
-        let mut h_t = Tensor::new(h, fan.route_count, i, x.dtype);
-        // Gate-up: the tokens' rows by route in, the products in expert
-        // order; on the tall block its swiglu lands them, else a pass does.
-        if takes_tall(&ordered, 2 * i, x.width) {
-            grouped_launch(
-                ctx,
-                op,
-                x,
-                p.gate_up,
-                &mut h_t,
-                experts,
-                &ordered,
-                act_div,
-                SORT_OUT,
-                Some(p.limit),
-                p.gate_up_experts,
-            )?;
-        } else {
-            let packed = ctx.scratch_stream(
-                op,
-                "linear.moe_ordered_packed",
-                rows * 2 * i as usize * elem,
-            )? as usize as u64;
-            let mut packed_t = Tensor::new(packed, fan.route_count, 2 * i, x.dtype);
-            select_grouped_launch(
-                ctx,
-                op,
-                x,
-                p.gate_up,
-                &mut packed_t,
-                experts,
-                &ordered,
-                act_div,
-                SORT_OUT,
-                p.gate_up_experts,
-            )?;
-            let clamp = if p.limit.is_some() { "true" } else { "false" };
-            ctx.fire(
-                op,
-                Fire::at(kernel(
-                    FILE,
-                    &format!("::pie::linear::moe_swiglu_ordered<{t}, {clamp}>"),
-                ))
-                .apply(Launch::grid(
-                    [fan.route_count, i.div_ceil(8 * 256), 1],
-                    [256, 1, 1],
-                )),
-                &[
-                    ArgValue::Ptr(packed),
-                    ArgValue::Ptr(h),
-                    ArgValue::Ptr(ordered.offsets),
-                    stated(op, experts)?.arg(),
-                    stated(op, i)?.arg(),
-                    p.limit.unwrap_or(f32::INFINITY).arg(),
-                ],
-            )?;
-        }
-        // Down: the ordered rows in, the products by route.
-        let mut routed = p.routed;
-        select_grouped_launch(
-            ctx,
-            op,
-            h_t,
-            p.down,
-            &mut routed,
-            experts,
-            &ordered,
-            1,
-            SORT_ACT,
-            p.down_experts,
-        )?;
-        weighted_sum(ctx, p.routed, p.weights, y)
-    }
 }

@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! An attention whose rows each read a span of keys (a segment table's, or a
 //! picture's clips') answers a host reference on every kernel that runs it:
 //! each head width a program states, spans no tile divides, grouped key heads,
@@ -59,10 +58,10 @@ fn close(raw: &[u8], want: &[f64], what: &str) {
 
 #[test]
 fn an_attention_over_spans_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     let plain = backend_metal::chip::tuning("", false);

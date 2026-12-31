@@ -9,8 +9,6 @@ constant constexpr int kIndexBlock = 256;
 
 constant constexpr int kIndexSimds = kIndexBlock / 32;
 
-constant constexpr int kMaxRopeDim = 256;
-
 // `index_topk`'s scorer for a handful of heads: lanes that share one key, and
 // the widest key it holds a register slice of.
 constant constexpr int kSmallHeads = 4;
@@ -31,40 +29,6 @@ inline float index_tg_sum(float v, threadgroup float* partials,
   if (simd_group == 0) {
     float x = (simd_lane < uint(kIndexSimds)) ? partials[simd_lane] : 0.0f;
     x = simd_sum(x);
-    if (simd_lane == 0) bcast[0] = x;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float out = bcast[0];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return out;
-}
-
-inline float index_tg_min(float v, threadgroup float* partials,
-                          threadgroup float* bcast, uint simd_lane,
-                          uint simd_group) {
-  const float t = simd_min(v);
-  if (simd_lane == 0) partials[simd_group] = t;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_group == 0) {
-    float x = (simd_lane < uint(kIndexSimds)) ? partials[simd_lane] : INFINITY;
-    x = simd_min(x);
-    if (simd_lane == 0) bcast[0] = x;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float out = bcast[0];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return out;
-}
-
-inline float index_tg_max(float v, threadgroup float* partials,
-                          threadgroup float* bcast, uint simd_lane,
-                          uint simd_group) {
-  const float t = simd_max(v);
-  if (simd_lane == 0) partials[simd_group] = t;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_group == 0) {
-    float x = (simd_lane < uint(kIndexSimds)) ? partials[simd_lane] : -INFINITY;
-    x = simd_max(x);
     if (simd_lane == 0) bcast[0] = x;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -145,20 +145,6 @@ pub fn lm_head(
     tiled_launch(ctx, "linear.matmul", act, codes, scales, biases, y, tuple)
 }
 
-/// [`matmul`] at a stated tile tuple, whatever the tuning picks.
-#[cfg(feature = "test-support")]
-pub fn matmul_with(
-    ctx: &Ctx,
-    act: Tensor,
-    codes: Tensor,
-    scales: Tensor,
-    biases: Tensor,
-    y: &mut Tensor,
-    tuple: Tuple,
-) -> Result<(), Error> {
-    tiled_launch(ctx, "linear.matmul", act, codes, scales, biases, y, tuple)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn tiled_launch(
     ctx: &Ctx,
@@ -455,80 +441,4 @@ pub fn decoded_plane(
         ],
     )?;
     Ok(plane)
-}
-
-pub fn repack(
-    ctx: &Ctx,
-    codes: Tensor,
-    scales: Tensor,
-    biases: Tensor,
-    out_codes: &mut Tensor,
-    out_scales: &mut Tensor,
-    out_biases: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "linear.repack";
-
-    let n = nonzero(OP, "N, the rows of the weight", codes.rows)?;
-    let k = nonzero(OP, "K, the width of the weight", codes.width)? * 2;
-    let Tiled { group, n_pad } = tiled(OP, codes, scales, biases, n, k)?;
-    if scales.rows != n || biases.rows != n {
-        return Err(refuse(
-            OP,
-            format!(
-                "an {n}-row code plane sits beside a {}-row scale plane and a {}-row bias \
-                 plane",
-                scales.rows, biases.rows
-            ),
-        ));
-    }
-    if out_codes.rows != n_pad
-        || out_codes.width != codes.width
-        || out_scales.rows != n_pad
-        || out_scales.width != scales.width
-        || out_biases.rows != n_pad
-        || out_biases.width != biases.width
-    {
-        return Err(refuse(
-            OP,
-            format!(
-                "the repack of a [{n}, {k}] weight is a [{n_pad}, {}] code plane and two \
-                 [{n_pad}, {}] factor planes",
-                codes.width, scales.width
-            ),
-        ));
-    }
-    let groups = k / group;
-    let words = n_pad / BAND * (k / BAND) * 32;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            FILE,
-            "::pie::linear::repack_affine_tiled<::pie::i32(4)>",
-        ))
-        .apply(Launch::flat(words, BLOCK)),
-        &[
-            codes.arg(),
-            out_codes.arg(),
-            stated(OP, n)?.arg(),
-            stated(OP, k)?.arg(),
-        ],
-    )?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(FILE, "::pie::linear::repack_factors_tiled"))
-            .apply(Launch::flat(n_pad * groups, BLOCK)),
-        &[
-            scales.arg(),
-            biases.arg(),
-            out_scales.arg(),
-            out_biases.arg(),
-            stated(OP, n)?.arg(),
-            stated(OP, groups)?.arg(),
-        ],
-    )
-}
-
-#[must_use]
-pub const fn repacked_rows(n: u32) -> u32 {
-    padded(n)
 }

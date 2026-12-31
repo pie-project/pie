@@ -77,16 +77,6 @@ impl FireRequest {
         self.lanes.iter().map(|lane| lane.tokens.len().max(1)).sum()
     }
 
-    /// What the fire asks its activation rung for: its own rows, or the
-    /// rows it carries where they are more ([`engine::fire::rung_holds`]),
-    /// or the buffered rung its step pads to ([`Self::pads_to`]).
-    #[must_use]
-    pub fn rung_rows(&self) -> usize {
-        self.tokens()
-            .max(self.carried as usize)
-            .max(self.pads_to as usize)
-    }
-
     /// The rows the fire reads out through the engine's table of readout
     /// rows ([`::engine::Lane::table_rows`]).
     #[must_use]

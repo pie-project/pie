@@ -9,10 +9,6 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/index.metal")),
     ),
     (
-        "attn/kv_codec.metal",
-        include_str!(concat!(source_root!(), "/attn/kv_codec.metal")),
-    ),
-    (
         "attn/kv_write.metal",
         include_str!(concat!(source_root!(), "/attn/kv_write.metal")),
     ),

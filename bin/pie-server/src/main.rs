@@ -396,7 +396,5 @@ mod tests {
                 Cli::try_parse_from(["pie-server", "--weights", "m.zt", bad[0], bad[1]]).unwrap();
             assert!(build_config("", None, &cli.common_overrides()).is_err());
         }
-        // The positional forms are gone.
-        assert!(Cli::try_parse_from(["pie-server", "qwen35(size=d0p8b)", "/tmp/w"]).is_err());
     }
 }

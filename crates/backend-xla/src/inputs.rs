@@ -70,20 +70,6 @@ impl Inputs {
         self.root(handles, Dtype::I32, rows, width, word)
     }
 
-    /// `values` as an f32 input.
-    pub fn f32s(&mut self, handles: &Handles, values: &[f32], width: u32) -> Tensor {
-        let width = width.max(1);
-        let mut v = values.to_vec();
-        if v.is_empty() {
-            v = vec![0.0; width as usize];
-        }
-        let rows = (v.len() as u32).div_ceil(width);
-        v.resize((rows * width) as usize, 0.0);
-        let word = self.image.len() as u32;
-        self.image.extend(v.iter().map(|x| x.to_bits()));
-        self.root(handles, Dtype::F32, rows, width, word)
-    }
-
     /// Raw rows of `dtype`, `bytes` as its storage form lays them.
     pub fn raw(
         &mut self,

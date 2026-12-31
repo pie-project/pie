@@ -20,8 +20,8 @@
 Pie runs WebAssembly programs ([*inferlets*](examples)) next to the model.
 An inferlet drives the forward pass and owns its state, so decoding, sampling,
 caching and agent loops are written per application in Python, JavaScript or
-Rust. Models are [Poem](models) programs; Pie ships as one binary for CUDA,
-ROCm, Metal, Vulkan, XLA and WebGPU.
+Rust. Models are [Poem](models) programs. Each release has a build for CUDA,
+for Metal, for Vulkan and for WebGPU; ROCm and XLA are built from source.
 
 ## Install
 
@@ -38,9 +38,9 @@ bash scripts/build-share.sh target/share/pie           # policies, drivers, mode
 export PATH="$PWD/target/release:$PATH"
 ```
 
-The install script installs the last release, whose commands differ from the
-ones below: follow the [install guide](https://pie-project.org/docs/install)
-with it.
+The install script installs the last release, whose commands may differ from
+those of `main` below: the [install guide](https://pie-project.org/docs/install)
+goes with it.
 
 ```bash
 curl -fsSL https://pie-project.org/install.sh | bash        # Linux, macOS, WSL

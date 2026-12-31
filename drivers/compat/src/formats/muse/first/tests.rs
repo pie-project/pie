@@ -42,6 +42,10 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
         .unwrap()
         .text();
     assert_eq!(text, WANT_PLAIN);
+    // A schema need be no object: `true` is one.
+    req.response_format = ResponseFormat::JsonSchema("true".into());
+    let text = write(&req, 0, &Media::default()).unwrap().text();
+    assert!(text.contains("json schema: true\n"), "{text}");
 }
 
 const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>Be brief. Reasoning strength: high.

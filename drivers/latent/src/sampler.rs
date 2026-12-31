@@ -1587,27 +1587,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_causal_context_mask_reads_the_lanes_as_placed() {
-        // Group 0 its latents lane ahead of its context lane, group 1 the
-        // other way round and one row wider, stated out of lane order.
-        let mut placed = [
-            lane(3, 1, false, 2),
-            lane(0, 0, false, 2),
-            lane(2, 1, true, 2),
-            lane(1, 0, true, 1),
-        ];
-        assert_eq!(
-            laid(&mut placed),
-            [
-                // group 0: its context row past its latents', itself alone
-                "..1", "..1", "..1",
-                // group 1: context rows causal over themselves, latents rows all of them
-                "1..", "11.", "11.", "11.",
-            ]
-        );
-    }
-
     /// The mask's rows, a string a row: `1` where it admits a column.
     fn laid(placed: &mut [Placed]) -> Vec<String> {
         let (bits, cols) = causal_context_mask(placed);

@@ -154,11 +154,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn color_every_case() {
-        grey_is_grey_in_both_layouts();
-        primaries_land_where_bt601_puts_them();
-    }
-
     fn grey_is_grey_in_both_layouts() {
         let rgb = vec![128u8; 4 * 4 * 3];
         let mut i420 = Vec::new();
@@ -176,6 +171,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn primaries_land_where_bt601_puts_them() {
         let rgb = [255u8, 0, 0].repeat(4);
         let mut out = Vec::new();

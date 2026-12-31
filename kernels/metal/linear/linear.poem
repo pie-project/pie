@@ -260,7 +260,7 @@ kernel(
 )
 
 # ---------------------------------------------------------------------------
-# Direct Primitive Ops (Step 7): linear.{rel_bias,moe_combine,group_routes}
+# Primitive ops: linear.{rel_bias,moe_combine,group_routes}
 # ---------------------------------------------------------------------------
 
 # P1. linear.rel_bias
@@ -436,7 +436,7 @@ kernel(
 )
 
 # ---------------------------------------------------------------------------
-# Direct Primitive Ops (B1b): linear.{moe_route,lora_correct,matmul}
+# Primitive ops: linear.{moe_route,lora_correct,matmul}
 # ---------------------------------------------------------------------------
 
 def _router_lanes(experts):

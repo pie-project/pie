@@ -9,8 +9,6 @@ const M3: &str = "M3";
 
 pub const RUNTIME_TEMPLATE: &str = include_str!("../../../runtime/metal/ptir_m1_runtime.metal");
 
-pub const GROUPED_PREAMBLE: &str = include_str!("../../../runtime/metal/ptir_m1_grouped.metal");
-
 pub fn common_effect_preamble() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| {
         let mut out = String::from("\n#include <metal_stdlib>\nusing namespace metal;\n");
@@ -66,20 +64,4 @@ struct M3RowMeta {
         out
     });
     &TEXT
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    #[test]
-    fn file_matches_emitted_text() {
-        assert_eq!(
-            GROUPED_PREAMBLE,
-            grouped_preamble(),
-            "crates/eta-compiler/runtime/metal/ptir_m1_grouped.metal has drifted from \
-             what layout::HOST_SHARED prints; re-copy the emitted text into the file"
-        );
-    }
 }

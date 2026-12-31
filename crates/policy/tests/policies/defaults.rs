@@ -2,8 +2,8 @@
 
 use ::policy::runtime::wit::Tier;
 use ::policy::tables::{
-    COLUMNS, PLACEMENT_HELPERS, PLACEMENT_WORKERS, REPLICATION_WORKERS, RETENTION_PRIORITY,
-    RETENTION_TIERS, SCHEDULE_HOLD, SCHEDULE_PRIORITY, Value,
+    COLUMNS, PLACEMENT_HELPERS, PLACEMENT_WORKERS, RETENTION_PRIORITY, RETENTION_TIERS,
+    SCHEDULE_HOLD, SCHEDULE_PRIORITY, Value,
 };
 
 use crate::rig::{Rig, process, whole, worker};
@@ -67,16 +67,13 @@ pub fn hold_on_a_worker(policy: &str, early: &[(&str, i64)], late: &[(&str, i64)
     assert_eq!(rig.tiers.rows.get(&prompt), Some(&3), "or on the host");
 }
 
-/// Under a cluster `policy`: every pool keeps copies and every worker that
+/// Under a cluster `policy`: every worker that
 /// serves others' passes helps; a session's turn goes first where its
 /// others are; a tied launch goes to its worker, whatever it names; with
 /// every worker full a launch is held, and placed once there is room.
 pub fn hold_in_the_cluster(policy: &str) {
     let mut rig = Rig::new(policy);
-    writes_only(
-        &rig,
-        &[PLACEMENT_WORKERS, PLACEMENT_HELPERS, REPLICATION_WORKERS],
-    );
+    writes_only(&rig, &[PLACEMENT_WORKERS, PLACEMENT_HELPERS]);
     rig.decode("1", false);
     rig.decode("2", false);
     rig.host
@@ -86,7 +83,6 @@ pub fn hold_in_the_cluster(policy: &str) {
     rig.host
         .put_worker("9", false, vec![(Tier::Host, None, 0)], 0, 0, None);
     rig.at(0);
-    assert_eq!(rig.copies.default, Some(vec!["9".into()]));
     assert_eq!(rig.helpers.default, Some(vec!["3".into()]));
 
     for (at, other) in [("1", "2"), ("2", "1")] {

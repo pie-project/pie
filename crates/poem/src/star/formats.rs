@@ -39,7 +39,8 @@ pub(crate) enum Read {
     Stack(Weight, Vec<Vec<String>>),
     Over(Weight, String, Expr),
     Expr(Weight, Expr),
-    Columns(Weight, String, i64, i64),
+    /// (its first column, their count, and the columns of the whole row)
+    Columns(Weight, String, i64, i64, Option<i64>),
     Rows(Weight, String, i64, i64),
     Gathered(Weight, String, Vec<i64>),
     Scaled(Weight, String, f32),
@@ -61,7 +62,7 @@ impl Read {
             Read::Stack(w, rows) => b.read_stack(&w, rows),
             Read::Over(w, from, over) => b.read_over(&w, from, |_| over),
             Read::Expr(w, expr) => b.read_expr(&w, expr),
-            Read::Columns(w, from, start, len) => b.read_columns(&w, from, start, len),
+            Read::Columns(w, from, start, len, row) => b.read_columns(&w, from, start, len, row),
             Read::Rows(w, from, start, len) => b.read_rows(&w, from, start, len),
             Read::Gathered(w, from, rows) => b.read_gathered(&w, from, rows),
             Read::Scaled(w, from, factor) => b.read_scaled(&w, from, factor),
@@ -219,20 +220,6 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().slice(
             self::axis(axis)?,
             start,
-            len,
-        )))
-    }
-
-    /// Every `stride`-th run of `len` along `axis`.
-    fn select(
-        this: &ExprValue,
-        #[starlark(require = pos)] axis: u32,
-        #[starlark(require = pos)] stride: i64,
-        #[starlark(require = pos)] len: i64,
-    ) -> anyhow::Result<ExprValue> {
-        Ok(ExprValue(this.0.clone().select(
-            self::axis(axis)?,
-            stride,
             len,
         )))
     }
@@ -1015,7 +1002,7 @@ pub(crate) fn note_reads() {
             if let Some(expr) = expr {
                 note_lay(w, &names, expr);
             }
-            note_leaf(w, names);
+            note_leaf(&read.packed_as(w), names);
         }
     }
 }
@@ -1159,6 +1146,16 @@ impl Read {
             Read::Expr(w, e) => (w, of(e)),
             Read::Own(..) | Read::Push(_) | Read::Extend(_) => return None,
         })
+    }
+
+    /// The weight a release's packed codes are told of: this read's, at the
+    /// width of the row it reads some columns of.
+    pub(crate) fn packed_as(&self, w: &Weight) -> Weight {
+        let mut w = w.clone();
+        if let (Read::Columns(.., Some(row)), Some(last)) = (self, w.shape.last_mut()) {
+            *last = row.unsigned_abs();
+        }
+        w
     }
 }
 
@@ -1614,16 +1611,18 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     }
 
     /// `w` lands columns `start .. start + len` (the last axis) of the
-    /// checkpoint's tensor `name`, packed codes included.
+    /// checkpoint's tensor `name`. Of packed codes, `row` states the columns
+    /// of a whole row: they are packed by it, and refused without it.
     fn read_columns<'v>(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] w: Value<'v>,
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] start: i64,
         #[starlark(require = pos)] len: i64,
+        #[starlark(require = named, default = NoneOr::None)] row: NoneOr<i64>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        state(Read::Columns(w, name, start, len))
+        state(Read::Columns(w, name, start, len, row.into_option()))
     }
 
     /// `w` lands rows `start .. start + len` (the first axis) of the

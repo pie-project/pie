@@ -333,7 +333,7 @@ __global__ __launch_bounds__(64) void moe_topk_sigmoid_sink(
 
 // y[n][h] = Σ_k weights[n][k] · routed[n·top_k + k][h], in rank order;
 // given `shared`, rounded and then shared[n][h]·sigmoid(gate[n·gate_stride])
-// added, as `moe_sigmoid_gate_add` would. Given `gate_w` (one row of k), the
+// added. Given `gate_w` (one row of k), the
 // gate is act[n] · gate_w, rounded, the block's own. VEC elements a thread
 // (8: hidden a multiple of 8, the rows 16-byte aligned).
 template <class T, int VEC>
@@ -706,12 +706,6 @@ __global__ __launch_bounds__(256) void moe_matmul_select_plain(
         by_rows(out, 1ull * top_k * N), top_k, act_div, K, N, expert_table, expert_hits);
 }
 
-// A one-token fire's routed MLP in two launches, a wave a row: each lane
-// holds CH 16-byte chunks of its row (K = 512·CH) and the activation's
-// matching chunks, so a row is one dot and one wave sum. Grid (routes or
-// tokens, ⌈rows / (4·RPW)⌉), 256 threads.
-constexpr int kDecodeWaves = 4;
-
 // A dword's two 16-bit elements as f32.
 template <class T>
 __device__ __forceinline__ void halves(u32 v, float& lo, float& hi) {
@@ -722,162 +716,6 @@ __device__ __forceinline__ void halves(u32 v, float& lo, float& hi) {
         lo = to_f32(__builtin_bit_cast(T, static_cast<unsigned short>(v)));
         hi = to_f32(__builtin_bit_cast(T, static_cast<unsigned short>(v >> 16)));
     }
-}
-
-template <class T>
-__device__ __forceinline__ float dot8(moe_u4 w, b128 x) {
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float a0, a1, b0, b1;
-        halves<T>(w[i], a0, a1);
-        halves<T>(x.w[i], b0, b1);
-        s = fmaf(a0, b0, s);
-        s = fmaf(a1, b1, s);
-    }
-    return s;
-}
-
-template <int CH, class T>
-__device__ __forceinline__ void decode_row(const T* row, moe_u4* w) {
-    const moe_u4* p = reinterpret_cast<const moe_u4*>(row) + lane();
-#pragma unroll
-    for (int c = 0; c < CH; ++c) w[c] = __builtin_nontemporal_load(p + c * kWave);
-}
-
-// h[route][i] = silu(G·x)·(U·x), G row i and U row I + i of the route's
-// packed [gate | up] expert; a dead route lands zeros.
-template <class T, int CH, int RPW>
-__device__ __forceinline__ void moe_decode_glu_rows(
-    Live live, const i32* __restrict__ topk_idx, const T* __restrict__ act,
-    const T* __restrict__ bank, T* __restrict__ h, int top_k, int I, long long expert_stride,
-    const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
-    constexpr int K = 512 * CH;
-    const int route = blockIdx.x;
-    if (live.past(route, top_k)) return;
-    const long long plane_route = route;
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
-    const int row0 = (blockIdx.y * kDecodeWaves + wave) * RPW;
-    if (row0 >= I) return;
-    const int l = lane();
-    const int expert = topk_idx[plane_route];
-    T* y = h + plane_route * I;
-    if (expert < 0) {
-        if (l < RPW && row0 + l < I) y[row0 + l] = from_f32<T>(0.f);
-        return;
-    }
-    // The activation's reads issue first: a wait for them waits out no weight.
-    const b128* x = reinterpret_cast<const b128*>(act + (plane_route / top_k) * K) + l;
-    b128 xs[CH];
-#pragma unroll
-    for (int c = 0; c < CH; ++c) xs[c] = x[c * kWave];
-    if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, 1u);
-    const T* w = expert_plane(bank, expert_stride, expert_table, 1, 0, expert);
-    moe_u4 g[RPW][CH], u[RPW][CH];
-#pragma unroll
-    for (int r = 0; r < RPW; ++r) {
-        const long long row = min(row0 + r, I - 1);
-        decode_row<CH>(w + row * K, g[r]);
-        decode_row<CH>(w + (I + row) * K, u[r]);
-    }
-#pragma unroll
-    for (int r = 0; r < RPW; ++r) {
-        float a = 0.f, b = 0.f;
-#pragma unroll
-        for (int c = 0; c < CH; ++c) {
-            a += dot8<T>(g[r][c], xs[c]);
-            b += dot8<T>(u[r][c], xs[c]);
-        }
-        a = wave_sum(a);
-        b = wave_sum(b);
-        if (l == 0 && row0 + r < I) y[row0 + r] = from_f32<T>(a / (1.f + __expf(-a)) * b);
-    }
-}
-
-template <class T, int CH, int RPW>
-__global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_glu(
-        const i32* __restrict__ topk_idx, const T* __restrict__ act, const T* __restrict__ bank,
-        T* __restrict__ h, int top_k, int I, long long expert_stride, FireWindow win,
-        const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
-    windowed<&moe_decode_glu_rows<T, CH, RPW>>(
-        win, by_rows(topk_idx, top_k), by_rows(act, 512ull * CH), bank,
-        by_rows(h, 1ull * top_k * I), top_k, I, expert_stride, expert_table, expert_hits);
-}
-
-// y[token][j] = Σ_k w_k · (D[e_k] row j)·h[route k], plus shared[token][j]·
-// sigmoid(gate[token·gate_stride]) where `shared` is given; a dead route
-// adds nothing.
-template <class T, int CH, int TOPK, int RPW>
-__device__ __forceinline__ void moe_decode_down_rows(
-    Live live, const i32* __restrict__ topk_idx, const float* __restrict__ weights,
-    const T* __restrict__ h, const T* __restrict__ bank, T* __restrict__ out,
-    const T* __restrict__ shared, const T* __restrict__ gate, int gate_stride, int H,
-    long long expert_stride, const u64* __restrict__ expert_table,
-    unsigned int* __restrict__ expert_hits) {
-    constexpr int K = 512 * CH;
-    if (live.past<long long>(blockIdx.x)) return;
-    const long long token = blockIdx.x;
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
-    const int row0 = (blockIdx.y * kDecodeWaves + wave) * RPW;
-    if (row0 >= H) return;
-    const int l = lane();
-    int expert[TOPK];
-    float wk[TOPK];
-#pragma unroll
-    for (int k = 0; k < TOPK; ++k) {
-        expert[k] = topk_idx[token * TOPK + k];
-        wk[k] = weights[token * TOPK + k];
-    }
-    if (blockIdx.y == 0 && threadIdx.x < TOPK) expert_note(expert_hits, expert[threadIdx.x], 1u);
-    const T* wd[TOPK];
-#pragma unroll
-    for (int k = 0; k < TOPK; ++k) wd[k] = expert_plane(bank, expert_stride, expert_table, 1, 0, max(expert[k], 0));
-    b128 hs[TOPK][CH];
-#pragma unroll
-    for (int k = 0; k < TOPK; ++k) {
-        const b128* x = reinterpret_cast<const b128*>(h + (token * TOPK + k) * K) + l;
-#pragma unroll
-        for (int c = 0; c < CH; ++c) hs[k][c] = x[c * kWave];
-    }
-    moe_u4 dv[RPW][TOPK][CH];
-#pragma unroll
-    for (int r = 0; r < RPW; ++r) {
-        const long long row = min(row0 + r, H - 1);
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k)
-            decode_row<CH>(wd[k] + row * K, dv[r][k]);
-    }
-    const float s = shared != nullptr ? 1.f / (1.f + __expf(-to_f32(gate[token * gate_stride]))) : 0.f;
-#pragma unroll
-    for (int r = 0; r < RPW; ++r) {
-        float acc = 0.f;
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
-            float d = 0.f;
-#pragma unroll
-            for (int c = 0; c < CH; ++c) d += dot8<T>(dv[r][k][c], hs[k][c]);
-            acc = expert[k] < 0 ? acc : fmaf(wk[k], d, acc);
-        }
-        acc = wave_sum(acc);
-        const int row = row0 + r;
-        if (l == 0 && row < H) {
-            if (shared != nullptr) acc = fmaf(to_f32(shared[token * H + row]), s, acc);
-            out[token * H + row] = from_f32<T>(acc);
-        }
-    }
-}
-
-template <class T, int CH, int TOPK, int RPW>
-__global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_down(
-        const i32* __restrict__ topk_idx, const float* __restrict__ weights,
-        const T* __restrict__ h, const T* __restrict__ bank, T* __restrict__ out,
-        const T* __restrict__ shared, const T* __restrict__ gate, int gate_stride, int H,
-        long long expert_stride, FireWindow win, const u64* __restrict__ expert_table,
-        unsigned int* __restrict__ expert_hits) {
-    windowed<&moe_decode_down_rows<T, CH, TOPK, RPW>>(
-        win, by_rows(topk_idx, TOPK), by_rows(weights, TOPK), by_rows(h, 512ull * TOPK * CH), bank,
-        by_rows(out, H), by_rows(shared, H), by_rows(gate, gate_stride), gate_stride, H,
-        expert_stride, expert_table, expert_hits);
 }
 
 constexpr int kDenseXcds = 8;
@@ -954,32 +792,6 @@ __global__ __launch_bounds__(256) void moe_matmul_select_dense_batch(
                                                   blockIdx.y);
 }
 
-
-// The gate-up leg's batch with its swiglu: h[route] = silu(G·x)·(U·x) over
-// a packed [gate | up] bank of 2n rows, as batch_tile's SWIGLU (grid
-// (shared items + work cap, ⌈n / 32⌉), 256 threads); a shared
-// expert as moe_matmul_select_dense_batch's, from the token rows `act`.
-template <class T, int MT>
-__global__ __launch_bounds__(256) void moe_matmul_select_dense_batch_swiglu(
-    const T* __restrict__ act, const i32* __restrict__ order, const i32* __restrict__ offsets,
-    const i32* __restrict__ work, const T* __restrict__ bank, T* __restrict__ h, int act_div, int n, int k,
-    int num_experts, const T* __restrict__ shared, T* __restrict__ shared_h, int shared_rows,
-    const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
-    constexpr int SBY = MT >= 32 ? 128 : 256;
-    const int items = (shared_rows + MT - 1) / MT, b = static_cast<int>(blockIdx.x);
-    if (b < items) {
-        batch_tile<BatchDense<T, SBY>, T, MT, 1, 3, true>(act, nullptr, b * MT, min(MT, shared_rows - b * MT),
-                                                          {shared}, nullptr, shared_h, 1, n, k, blockIdx.y);
-        return;
-    }
-    GroupItem item;
-    if (!group_item(offsets, work, num_experts, MT, item, b - items)) return;
-    if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, item.expert, item.count);
-    const T* w = expert_plane(bank, static_cast<long long>(2) * n * k, expert_table, 1, 0, item.expert);
-    batch_tile<BatchDense<T, SBY>, T, MT, 1, 3, true>(act, order, item.begin, item.count, {w}, nullptr, h, act_div, n,
-                                                      k, blockIdx.y);
-}
-
 // The wide dense leg (wide decode batches): one work item of up to 4·MW
 // routes a block, NT weight rows, KC elements a stage; k a multiple of KC and the activation
 // under 4 GiB. One dimension of 8·per_xcd·tiles blocks: XCD x (block b runs
@@ -1021,44 +833,9 @@ __global__ __launch_bounds__(256) void dense_batch_bf16(const bf16* __restrict__
         slice);
 }
 
+// -------------------------------- hipBLASLt's grouped GEMM (hip/lt_grouped.rs) --
 
-// ------------------------------------------------ the ordered routed MLP --
-
-// The routed MLP's activation over rows in expert order: h[i] = silu(g) · u
-// of packed[i] = [g | u] (g capped above at `limit`, u held to ±limit, when
-// CLAMP), for the live routes i < offsets[E]. Grid (route cap, ⌈I / (8 ·
-// 256)⌉), 256 threads, eight elements a thread; I a multiple of 8.
-template <class T, bool CLAMP>
-__global__ __launch_bounds__(256) void moe_swiglu_ordered(const T* __restrict__ packed, T* __restrict__ h,
-                                                          const i32* __restrict__ offsets, int num_experts, int I,
-                                                          float limit) {
-    const int i = blockIdx.x;
-    if (i >= offsets[num_experts]) return;
-    const int c = (blockIdx.y * 256 + threadIdx.x) * 8;
-    if (c >= I) return;
-    const long long row = static_cast<long long>(i);
-    const Pack8<T> g = *reinterpret_cast<const Pack8<T>*>(packed + row * 2 * I + c);
-    const Pack8<T> u = *reinterpret_cast<const Pack8<T>*>(packed + row * 2 * I + I + c);
-    Pack8<T> o;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        float gv = to_f32(g.v[e]), uv = to_f32(u.v[e]);
-        if constexpr (CLAMP) {
-            gv = fminf(gv, limit);
-            uv = fminf(fmaxf(uv, -limit), limit);
-            o.v[e] = from_f32<T>(gv / (1.f + expf(-gv)) * uv);
-        } else {
-            o.v[e] = from_f32<T>(gv * (1.f / (1.f + __expf(-gv))) * uv);
-        }
-    }
-    *reinterpret_cast<Pack8<T>*>(h + row * I + c) = o;
-}
-
-// The hipBLASLt grouped leg (hip/lt_grouped.rs): routes in expert order
-// from moe_route_order. Each expert's `UserArguments` (49 words: m its
-// weight rows, n its routes, k; a/b/d its planes) is written here, an n = 0
-// sentinel after the last so a worst-case grid's spare groups end there.
-// One UserArguments record: d[c, n] = b[c, k] · a[n, k]ᵀ (c = 0 with n = 0
+// One `UserArguments` record (49 words): d[c, n] = b[c, k] · a[n, k]ᵀ (c = 0 with n = 0
 // is the sentinel a worst-case grid's spare groups end at).
 // `ldd`: d's (and c's) leading dimension, `n` where d is the group's own
 // [c, n] plane, wider where it is a column band of a wider one.
@@ -1100,68 +877,6 @@ __device__ __forceinline__ void lt_record(u32* __restrict__ rec, u32 n, u32 c, u
     lt_record_ld<T>(rec, n, c, k, d, a, b, n);
 }
 
-// An expert's weight is its entry in `expert_table` when given, and
-// `expert_hits` counts its routes.
-template <class T>
-__device__ __forceinline__ void lt_write_args(const i32* __restrict__ offsets, u32* __restrict__ args, u64 bank,
-                                              u64 staged_in, u64 staged_out, int n, int k, int num_experts,
-                                              const u64* __restrict__ expert_table,
-                                              unsigned int* __restrict__ expert_hits) {
-    for (int e = threadIdx.x; e <= num_experts; e += blockDim.x) {
-        u32* rec = args + static_cast<long long>(e) * 49;
-        if (e == num_experts) {
-            lt_record<T>(rec, 0, 0, 0, 0, 0, 0);
-            continue;
-        }
-        const u32 off = static_cast<u32>(offsets[e]);
-        const u32 c = static_cast<u32>(offsets[e + 1]) - off;
-        if (c != 0) expert_note(expert_hits, e, c);
-        const u64 w = expert_table != nullptr ? expert_table[e] : bank + static_cast<u64>(e) * n * k * sizeof(T);
-        lt_record<T>(rec, n, c, k, staged_out + static_cast<u64>(off) * n * sizeof(T), w,
-                     staged_in + static_cast<u64>(off) * k * sizeof(T));
-    }
-}
-
-// The routing scatter: the routes' rows gathered by expert into `staged`
-// (row p = act[order[p] / act_div]) and, when `pos` is given, each route's
-// row there (pos[order[p]] = p); block 0 writes the arguments as well. Rows
-// move in 16-byte pieces (k a multiple of 8), a grid-stride over the live
-// routes.
-template <class T>
-__global__ __launch_bounds__(256) void moe_lt_scatter(const T* __restrict__ act, const i32* __restrict__ order,
-                                                      const i32* __restrict__ offsets, T* __restrict__ staged,
-                                                      u32* __restrict__ args, i32* __restrict__ pos, u64 bank,
-                                                      u64 staged_out, int act_div, int n, int k, int num_experts,
-                                                      const u64* __restrict__ expert_table,
-                                                      unsigned int* __restrict__ expert_hits) {
-    if (blockIdx.x == 0)
-        lt_write_args<T>(offsets, args, bank, reinterpret_cast<u64>(staged), staged_out, n, k, num_experts,
-                         expert_table, expert_hits);
-    using V = uint4;
-    const int pieces = k / 8;
-    const long long routed = offsets[num_experts];
-    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
-    const long long first = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (pos != nullptr)
-        for (long long p = first; p < routed; p += stride) pos[order[p]] = static_cast<i32>(p);
-    for (long long i = first; i < routed * pieces; i += stride) {
-        const long long p = i / pieces;
-        const int c = static_cast<int>(i - p * pieces);
-        const long long src = static_cast<long long>(order[p] / act_div) * k;
-        reinterpret_cast<V*>(staged + p * k)[c] = reinterpret_cast<const V*>(act + src)[c];
-    }
-}
-
-// The arguments alone, for a leg whose rows are already by expert (the down
-// projection of the sorted routed MLP). One block.
-template <class T>
-__global__ __launch_bounds__(256) void moe_lt_args(const i32* __restrict__ offsets, u32* __restrict__ args, u64 bank,
-                                                   u64 staged_in, u64 staged_out, int n, int k, int num_experts,
-                                                   const u64* __restrict__ expert_table,
-                                                   unsigned int* __restrict__ expert_hits) {
-    lt_write_args<T>(offsets, args, bank, staged_in, staged_out, n, k, num_experts, expert_table, expert_hits);
-}
-
 // A projection over the live rows of a padded plane (an lm head over a
 // body's readouts): `live` names how many of `rows` are, and launch r of
 // three grouped GEMMs takes them when they number in (bounds[r], bounds[r +
@@ -1199,36 +914,6 @@ __global__ __launch_bounds__(64) void dense_lt_live_args(const u32* __restrict__
             lt_record<T>(rec, 0, 0, 0, 0, 0, 0);
         }
     }
-}
-
-// The sorted routed MLP's fold: y[n][h] = Σ_k weights[n][k] ·
-// sorted[pos[n·top_k + k]][h], summed in f32 and rounded once; a dead route
-// (expert < 0) adds nothing. As moe_weighted_sum, over the staged window.
-template <class T>
-__device__ __forceinline__ void moe_lt_fold_rows(
-    Live live, T* __restrict__ out, const T* __restrict__ sorted, const i32* __restrict__ pos,
-    const i32* __restrict__ routes, const float* __restrict__ weights, int top_k, int hidden) {
-    if (live.past<long long>(blockIdx.x)) return;
-    const long long n = blockIdx.x;
-    const int h = blockIdx.y * blockDim.x + threadIdx.x;
-    if (h >= hidden) return;
-    const long long base = n * top_k;
-    float acc = 0.f;
-    for (int k = 0; k < top_k; ++k) {
-        if (routes[base + k] < 0) continue;
-        acc += weights[base + k] * to_f32(sorted[static_cast<long long>(pos[base + k]) * hidden + h]);
-    }
-    out[n * hidden + h] = from_f32<T>(acc);
-}
-
-template <class T>
-__global__ void moe_lt_fold(
-        T* __restrict__ out, const T* __restrict__ sorted, const i32* __restrict__ pos,
-        const i32* __restrict__ routes, const float* __restrict__ weights, int top_k, int hidden,
-        FireWindow win) {
-    windowed<&moe_lt_fold_rows<T>>(
-        win, by_rows(out, hidden), sorted, by_rows(pos, top_k), by_rows(routes, top_k),
-        by_rows(weights, top_k), top_k, hidden);
 }
 
 }  // namespace pie::linear

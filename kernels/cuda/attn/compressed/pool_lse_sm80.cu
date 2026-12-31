@@ -241,9 +241,9 @@ __device__ __forceinline__ void pool_lse_mma_rows(
     const float inv_lo = l_lo > 0.f ? 1.f / l_lo : 0.f;
     const float inv_hi = l_hi > 0.f ? 1.f / l_hi : 0.f;
     if (win_o != nullptr) {
-        // The window's partial folded in as `merge_lse_combine` folds it and
-        // the sinks applied as `sink_rescale` applies them, into `o`, each
-        // rounded to bf16 where the three launches rounded it.
+        // The window's partial folded in by the two log-sum-exps and
+        // the sinks applied, into `o`, each rounded to bf16 as its own
+        // launch would round it.
         struct Fold {
             int mode;  // 0: the window alone, 1: the pool alone, 2: both
             float w1, w2, inv_total, r;

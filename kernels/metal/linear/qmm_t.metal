@@ -423,71 +423,6 @@ template <int group_size, int bits, int BM, int BK, int BN>
       tid, simd_gid, simd_lid);
 }
 
-template <int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_bias_fp16_precast(
-    const device uint32_t* w [[buffer(0)]],
-    const device bfloat* scales [[buffer(1)]],
-    const device bfloat* biases [[buffer(2)]],
-    device bfloat* y [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant int& ld [[buffer(14)]],
-    const device bfloat* bias [[buffer(7)]],
-    const device half* x [[buffer(12)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  threadgroup half Xs[BM * BK_padded];
-  threadgroup half Ws[BN * BK_padded];
-  qmm_t_fp16_precast_impl<bfloat, group_size, bits, BM, BK, BN, true>(
-      w, scales, biases, x, y, bias, Xs, Ws, K, ld, K, N, tid, simd_gid, simd_lid);
-}
-
-template <int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_residual_fp16_precast(
-    const device uint32_t* w [[buffer(0)]],
-    const device bfloat* scales [[buffer(1)]],
-    const device bfloat* biases [[buffer(2)]],
-    device bfloat* y [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant int& ld [[buffer(14)]],
-    const device bfloat* residual [[buffer(7)]],
-    const device half* x [[buffer(12)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  threadgroup half Xs[BM * BK_padded];
-  threadgroup half Ws[BN * BK_padded];
-  qmm_t_fp16_precast_impl<bfloat, group_size, bits, BM, BK, BN, false, true>(
-      w, scales, biases, x, y, residual, Xs, Ws, K, ld, K, N, tid, simd_gid,
-      simd_lid);
-}
-
-template <typename T, int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_aligned_bias(
-    const device uint32_t* w   [[buffer(0)]],
-    const device T* scales     [[buffer(1)]],
-    const device T* biases     [[buffer(2)]],
-    const device T* x          [[buffer(3)]],
-    device T* y                [[buffer(4)]],
-    const constant int& K      [[buffer(5)]],
-    const constant int& N      [[buffer(6)]],
-    const constant int& ld     [[buffer(14)]],
-
-    const device T* bias       [[buffer(7)]],
-    uint3 tid       [[threadgroup_position_in_grid]],
-    uint simd_gid   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid   [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  threadgroup half Xs[BM * BK_padded];
-  threadgroup half Ws[BN * BK_padded];
-  qmm_t_aligned_half_impl<T, group_size, bits, BM, BK, BN, false, true>(
-      w, scales, biases, x, y, bias, Xs, Ws, K, ld, N, tid, simd_gid, simd_lid);
-}
-
 template <typename T, int group_size, int bits, int BM, int BK, int BN,
           int WM = qmm_wm<BM>(), int WN = 2>
 [[kernel]] void affine_qmm_t_wide(
@@ -528,27 +463,6 @@ template <typename T, int group_size, int bits, int BM, int BK, int BN,
   threadgroup half Ws[BN * BK_padded];
   qmm_t_aligned_half_impl<T, group_size, bits, BM, BK, BN, false, false, WM, WN>(
       w, scales, biases, x, y, nullptr, Xs, Ws, K, ld, N, tid, simd_gid, simd_lid);
-}
-
-template <typename T, int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_aligned_residual(
-    const device uint32_t* w   [[buffer(0)]],
-    const device T* scales     [[buffer(1)]],
-    const device T* biases     [[buffer(2)]],
-    const device T* x          [[buffer(3)]],
-    device T* y                [[buffer(4)]],
-    const constant int& K      [[buffer(5)]],
-    const constant int& N      [[buffer(6)]],
-    const constant int& ld     [[buffer(14)]],
-    const device T* residual   [[buffer(7)]],
-    uint3 tid       [[threadgroup_position_in_grid]],
-    uint simd_gid   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid   [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  threadgroup half Xs[BM * BK_padded];
-  threadgroup half Ws[BN * BK_padded];
-  qmm_t_aligned_half_impl<T, group_size, bits, BM, BK, BN, true>(
-      w, scales, biases, x, y, residual, Xs, Ws, K, ld, N, tid, simd_gid, simd_lid);
 }
 
 template <typename T, int group_size, int bits, int BM, int BK, int BN>
@@ -823,20 +737,6 @@ template <typename T, int BM, int BK, int BN>
       const device bfloat*, device bfloat*, const constant int&,               \
       const constant int&, const constant int&, uint3, uint, uint);
 
-#define PIE_STAMP_qmm_t_residual(entry, gs, b, bm, bk, bn)                     \
-  template [[host_name(entry)]]                                                \
-  [[kernel]] void affine_qmm_t_aligned_residual<bfloat, gs, b, bm, bk, bn>(    \
-      const device uint32_t*, const device bfloat*, const device bfloat*,      \
-      const device bfloat*, device bfloat*, const constant int&,               \
-      const constant int&, const constant int&, const device bfloat*, uint3, uint, uint);
-
-#define PIE_STAMP_qmm_t_bias(entry, gs, b, bm, bk, bn)                         \
-  template [[host_name(entry)]]                                                \
-  [[kernel]] void affine_qmm_t_aligned_bias<bfloat, gs, b, bm, bk, bn>(        \
-      const device uint32_t*, const device bfloat*, const device bfloat*,      \
-      const device bfloat*, device bfloat*, const constant int&,               \
-      const constant int&, const constant int&, const device bfloat*, uint3, uint, uint);
-
 #define instantiate_mxfp4_qmm_t_routed(bm, bn)                              \
   template [[host_name("mxfp4_qmm_t_routed_bias_bfloat16_bm_" #bm           \
                        "_bn_" #bn)]]                                         \
@@ -906,328 +806,14 @@ instantiate_qmm_t_routed_fp16(64, 64)
 
 instantiate_qmm_t_fp16_precast(16, 16)
 instantiate_qmm_t_fp16_precast(16, 32)
-instantiate_qmm_t_fp16_precast(16, 64)
 instantiate_qmm_t_fp16_precast(32, 16)
 instantiate_qmm_t_fp16_precast(32, 32)
-instantiate_qmm_t_fp16_precast(32, 64)
 instantiate_qmm_t_fp16_precast(64, 16)
 instantiate_qmm_t_fp16_precast(64, 32)
-instantiate_qmm_t_fp16_precast(64, 64)
 
 instantiate_qmm_t_fp16_precast(8, 16)
 instantiate_qmm_t_fp16_precast(8, 32)
-instantiate_qmm_t_fp16_precast(8, 64)
 
-#define instantiate_qmm_t_bias_fp16_precast(bm, bn)                          \
-  template [[host_name("affine_qmm_t_bias_fp16_precast_bfloat16_gs_64_b_4"   \
-                       "_bm_" #bm "_bn_" #bn)]]                              \
-  [[kernel]] void affine_qmm_t_bias_fp16_precast<64, 4, bm, 64, bn>(         \
-      const device uint32_t*, const device bfloat*, const device bfloat*,    \
-      device bfloat*, const constant int&, const constant int&, const constant int&,              \
-      const device bfloat*, const device half*, uint3, uint, uint);
-
-#define instantiate_qmm_t_residual_fp16_precast(bm, bn)                      \
-  template [[host_name("affine_qmm_t_residual_fp16_precast_bfloat16"         \
-                       "_gs_64_b_4_bm_" #bm "_bn_" #bn)]]                    \
-  [[kernel]] void affine_qmm_t_residual_fp16_precast<64, 4, bm, 64, bn>(     \
-      const device uint32_t*, const device bfloat*, const device bfloat*,    \
-      device bfloat*, const constant int&, const constant int&, const constant int&,              \
-      const device bfloat*, const device half*, uint3, uint, uint);
-
-instantiate_qmm_t_residual_fp16_precast(16, 16)
-instantiate_qmm_t_residual_fp16_precast(16, 32)
-instantiate_qmm_t_residual_fp16_precast(16, 64)
-instantiate_qmm_t_residual_fp16_precast(32, 16)
-instantiate_qmm_t_residual_fp16_precast(32, 32)
-instantiate_qmm_t_residual_fp16_precast(32, 64)
-instantiate_qmm_t_residual_fp16_precast(64, 16)
-instantiate_qmm_t_residual_fp16_precast(64, 32)
-instantiate_qmm_t_residual_fp16_precast(64, 64)
-instantiate_qmm_t_residual_fp16_precast(8, 16)
-instantiate_qmm_t_residual_fp16_precast(8, 32)
-instantiate_qmm_t_residual_fp16_precast(8, 64)
-
-instantiate_qmm_t_bias_fp16_precast(16, 16)
-instantiate_qmm_t_bias_fp16_precast(16, 32)
-instantiate_qmm_t_bias_fp16_precast(16, 64)
-instantiate_qmm_t_bias_fp16_precast(32, 16)
-instantiate_qmm_t_bias_fp16_precast(32, 32)
-instantiate_qmm_t_bias_fp16_precast(32, 64)
-instantiate_qmm_t_bias_fp16_precast(64, 16)
-instantiate_qmm_t_bias_fp16_precast(64, 32)
-instantiate_qmm_t_bias_fp16_precast(64, 64)
-instantiate_qmm_t_bias_fp16_precast(8, 16)
-instantiate_qmm_t_bias_fp16_precast(8, 32)
-instantiate_qmm_t_bias_fp16_precast(8, 64)
-
-template <typename T, int group_size, int bits, int BM, int BK, int BN,
-          bool WITH_RESIDUAL>
-METAL_FUNC void qmm_t_strided_impl(
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device T* x,
-    device T* y,
-    const device T* residual,
-    threadgroup T* Xs,
-    threadgroup T* Ws,
-    const constant int& K,
-    const constant int& N,
-    const constant int& row_stride,
-    uint3 tid,
-    uint simd_gid,
-    uint simd_lid) {
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using loader_w_t = typename AffineLoaderFor<
-      T, BN, BK, BK_padded, qmm_tgp<BM>(), group_size, bits, T>::type;
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int y_col = int(tid.x) * BN;
-
-  auto wl = (const device uint8_t*)w;
-  wl += int64_t(y_col) * K_w;
-  scales += int64_t(y_col) * K_g;
-  biases += int64_t(y_col) * K_g;
-  loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
-  qmm_t_loaded_impl<T, T, loader_w_t, BM, BK, BN, WITH_RESIDUAL, false>(
-      x, y, residual, Xs, Ws, row_stride, row_stride, K,
-      tid, simd_gid, simd_lid, loader_w);
-  (void)N;
-}
-
-template <typename T, int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_strided(
-    const device uint32_t* w   [[buffer(0)]],
-    const device T* scales     [[buffer(1)]],
-    const device T* biases     [[buffer(2)]],
-    const device T* x          [[buffer(3)]],
-    device T* y                [[buffer(4)]],
-    const constant int& K      [[buffer(5)]],
-    const constant int& N      [[buffer(6)]],
-    const constant int& row_stride [[buffer(8)]],
-    uint3 tid       [[threadgroup_position_in_grid]],
-    uint simd_gid   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid   [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
-  qmm_t_strided_impl<T, group_size, bits, BM, BK, BN, false>(
-      w, scales, biases, x, y, nullptr, Xs, Ws, K, N, row_stride,
-      tid, simd_gid, simd_lid);
-}
-
-template <typename T, int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_strided_residual(
-    const device uint32_t* w   [[buffer(0)]],
-    const device T* scales     [[buffer(1)]],
-    const device T* biases     [[buffer(2)]],
-    const device T* x          [[buffer(3)]],
-    device T* y                [[buffer(4)]],
-    const constant int& K      [[buffer(5)]],
-    const constant int& N      [[buffer(6)]],
-    const device T* residual   [[buffer(7)]],
-    const constant int& row_stride [[buffer(8)]],
-    uint3 tid       [[threadgroup_position_in_grid]],
-    uint simd_gid   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid   [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
-  qmm_t_strided_impl<T, group_size, bits, BM, BK, BN, true>(
-      w, scales, biases, x, y, residual, Xs, Ws, K, N, row_stride,
-      tid, simd_gid, simd_lid);
-}
-
-template <int group_size, int bits, int BM, int BK, int BN, bool WITH_RESIDUAL>
-METAL_FUNC void qmm_t_strided_fp16_precast_impl(
-    const device uint32_t* w,
-    const device bfloat* scales,
-    const device bfloat* biases,
-    const device half* x,
-    device bfloat* y,
-    const device bfloat* residual,
-    threadgroup half* Xs,
-    threadgroup half* Ws,
-    const constant int& K,
-    const constant int& N,
-    const constant int& row_stride,
-    uint3 tid,
-    uint simd_gid,
-    uint simd_lid) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-
-  using loader_w_t = typename AffineLoaderFor<
-      bfloat, BN, BK, BK_padded, qmm_tgp<BM>(), group_size, bits, half>::type;
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int y_col = int(tid.x) * BN;
-
-  auto wl = (const device uint8_t*)w;
-  wl += int64_t(y_col) * K_w;
-  scales += int64_t(y_col) * K_g;
-  biases += int64_t(y_col) * K_g;
-  loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
-  qmm_t_loaded_impl<half, bfloat, loader_w_t, BM, BK, BN,
-                    WITH_RESIDUAL, false>(
-      x, y, residual, Xs, Ws, row_stride, row_stride, K,
-      tid, simd_gid, simd_lid, loader_w);
-  (void)N;
-}
-
-template <int group_size, int bits, int BM, int BK, int BN, bool WITH_RESIDUAL>
-[[kernel]] void affine_qmm_t_strided_fp16_precast(
-    const device uint32_t* w [[buffer(0)]],
-    const device bfloat* scales [[buffer(1)]],
-    const device bfloat* biases [[buffer(2)]],
-    device bfloat* y [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const device bfloat* residual [[buffer(7)]],
-    const constant int& row_stride [[buffer(8)]],
-    const device half* x [[buffer(12)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  threadgroup half Xs[BM * BK_padded];
-  threadgroup half Ws[BN * BK_padded];
-  qmm_t_strided_fp16_precast_impl<group_size, bits, BM, BK, BN, WITH_RESIDUAL>(
-      w, scales, biases, x, y, residual, Xs, Ws, K, N, row_stride,
-      tid, simd_gid, simd_lid);
-}
-
-#define instantiate_qmm_t_strided(gs, bm, bk, bn, b)                                     \
-  template [[host_name("affine_qmm_t_strided_bfloat16_gs_" #gs "_b_" #b "_bm_" #bm "_bn_" #bn)]] \
-  [[kernel]] void affine_qmm_t_strided<bfloat, gs, b, bm, bk, bn>(                \
-      const device uint32_t*, const device bfloat*, const device bfloat*,         \
-      const device bfloat*, device bfloat*, const constant int&,                  \
-      const constant int&, const constant int&, uint3, uint, uint);               \
-  template [[host_name("affine_qmm_t_strided_residual_bfloat16_gs_" #gs "_b_" #b "_bm_" #bm "_bn_" #bn)]] \
-  [[kernel]] void affine_qmm_t_strided_residual<bfloat, gs, b, bm, bk, bn>(       \
-      const device uint32_t*, const device bfloat*, const device bfloat*,         \
-      const device bfloat*, device bfloat*, const constant int&,                  \
-      const constant int&, const device bfloat*, const constant int&,             \
-      uint3, uint, uint);
-
-instantiate_qmm_t_strided(64, 16, 32, 32, 4)
-instantiate_qmm_t_strided(32, 16, 32, 32, 4)
-instantiate_qmm_t_strided(128, 16, 32, 32, 4)
-instantiate_qmm_t_strided(64, 16, 32, 32, 8)
-instantiate_qmm_t_strided(32, 16, 32, 32, 8)
-instantiate_qmm_t_strided(128, 16, 32, 32, 8)
-instantiate_qmm_t_strided(64, 32, 32, 32, 4)
-instantiate_qmm_t_strided(32, 32, 32, 32, 4)
-instantiate_qmm_t_strided(128, 32, 32, 32, 4)
-instantiate_qmm_t_strided(64, 32, 32, 32, 8)
-instantiate_qmm_t_strided(32, 32, 32, 32, 8)
-instantiate_qmm_t_strided(128, 32, 32, 32, 8)
-instantiate_qmm_t_strided(64, 64, 32, 32, 4)
-instantiate_qmm_t_strided(32, 64, 32, 32, 4)
-instantiate_qmm_t_strided(128, 64, 32, 32, 4)
-instantiate_qmm_t_strided(64, 64, 32, 32, 8)
-instantiate_qmm_t_strided(32, 64, 32, 32, 8)
-instantiate_qmm_t_strided(128, 64, 32, 32, 8)
-
-#define instantiate_qmm_t_strided_fp16_precast(bm, residual, name)           \
-  template [[host_name("affine_qmm_t_strided_fp16_precast" name              \
-                       "_bfloat16_gs_64_b_4_bm_" #bm "_bn_32")]]              \
-  [[kernel]] void affine_qmm_t_strided_fp16_precast<64, 4, bm, 32, 32, residual>(\
-      const device uint32_t*, const device bfloat*, const device bfloat*,    \
-      device bfloat*, const constant int&, const constant int&,              \
-      const device bfloat*, const constant int&, const device half*,         \
-      uint3, uint, uint);
-
-instantiate_qmm_t_strided_fp16_precast(16, false, "")
-instantiate_qmm_t_strided_fp16_precast(32, false, "")
-instantiate_qmm_t_strided_fp16_precast(16, true, "_residual")
-instantiate_qmm_t_strided_fp16_precast(32, true, "_residual")
-instantiate_qmm_t_strided_fp16_precast(64, false, "")
-instantiate_qmm_t_strided_fp16_precast(64, true, "_residual")
-
-template <typename T, int group_size, int bits, int vecs_per_tg, int k_lanes>
-[[kernel]] void affine_qmv_wide_strided(
-    const device uint32_t* w [[buffer(0)]],
-    const device T* scales [[buffer(1)]],
-    const device T* biases [[buffer(2)]],
-    const device T* x [[buffer(3)]],
-    device T* y [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant int& row_stride [[buffer(8)]],
-    const constant int& M [[buffer(9)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int num_simdgroups = 2;
-  constexpr int results_per_simdgroup = SIMD_SIZE / k_lanes;
-  constexpr int sub = 8;
-
-  const short k_lane = simd_lid % k_lanes;
-  const short sg_row = simd_lid / k_lanes;
-  const int out_row = int(tid.y) * (results_per_simdgroup * num_simdgroups) +
-      results_per_simdgroup * int(simd_gid) + int(sg_row);
-  const int vec0 = int(tid.x) * vecs_per_tg;
-  const int row = min(out_row, N - 1);
-
-  const int row_w = K * bits / 8;
-  const int row_g = K / group_size;
-  const device uint8_t* wrow = (const device uint8_t*)w + int64_t(row) * row_w;
-  const device T* srow = scales + int64_t(row) * row_g;
-  const device T* brow = biases + int64_t(row) * row_g;
-
-  const device T* xv[vecs_per_tg];
-  for (int v = 0; v < vecs_per_tg; ++v)
-    xv[v] = x + min(vec0 + v, M - 1) * row_stride;
-
-  float result[vecs_per_tg] = {0};
-  for (int g = k_lane; g < row_g; g += k_lanes) {
-    const float scale = float(srow[g]);
-    const float bias = float(brow[g]);
-    for (int sc = 0; sc < group_size / sub; ++sc) {
-      const int k0 = g * group_size + sc * sub;
-      const device uint8_t* wc = wrow + k0 * bits / 8;
-      float wd[sub];
-      dequantize<float, sub, bits>(wc, scale, bias, wd);
-      for (int v = 0; v < vecs_per_tg; ++v) {
-        float acc = 0;
-        for (int i = 0; i < sub; ++i) acc += float(xv[v][k0 + i]) * wd[i];
-        result[v] += acc;
-      }
-    }
-  }
-
-  for (int v = 0; v < vecs_per_tg; ++v) {
-    if constexpr (k_lanes >= 16) result[v] += simd_shuffle_down(result[v], 8);
-    if constexpr (k_lanes >= 8) result[v] += simd_shuffle_down(result[v], 4);
-    if constexpr (k_lanes >= 4) result[v] += simd_shuffle_down(result[v], 2);
-    if constexpr (k_lanes >= 2) result[v] += simd_shuffle_down(result[v], 1);
-  }
-  if (k_lane == 0 && out_row < N) {
-    for (int v = 0; v < vecs_per_tg; ++v)
-      if (vec0 + v < M)
-        y[(vec0 + v) * row_stride + out_row] = T(result[v]);
-  }
-}
-
-#define instantiate_qmv_wide_strided(b, v, kl)                               \
-  template [[host_name("affine_qmv_wide_strided_bfloat16_gs_64_b_" #b "_v_" #v \
-                       "_kl_" #kl)]]                                         \
-  [[kernel]] void affine_qmv_wide_strided<bfloat, 64, b, v, kl>(            \
-      const device uint32_t*, const device bfloat*, const device bfloat*,    \
-      const device bfloat*, device bfloat*, const constant int&,             \
-      const constant int&, const constant int&, const constant int&,         \
-      uint3, uint, uint);
-
-instantiate_qmv_wide_strided(4, 4, 8)
-
-instantiate_qmv_wide_strided(8, 4, 8)
 
 template <typename T, typename P, int group_size, int bits, int BM, int BK, int BN>
 METAL_FUNC void qmm_t_splitk_impl(
@@ -1302,40 +888,6 @@ template <typename T, typename P, int group_size, int bits, int BM, int BK, int 
       k_partition_size, N, tid, simd_gid, simd_lid);
 }
 
-template <typename P, int group_size, int bits, int BM, int BK, int BN>
-[[kernel]] void affine_qmm_t_splitk_fp16_precast(
-    const device uint32_t* w [[buffer(0)]],
-    const device bfloat* scales [[buffer(1)]],
-    const device bfloat* biases [[buffer(2)]],
-    device P* y [[buffer(8)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant int& ld [[buffer(14)]],
-    const constant int& k_partition_size [[buffer(9)]],
-    const constant int& split_k_partition_stride [[buffer(10)]],
-    const device half* x [[buffer(12)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BK_padded = BK + 16 / sizeof(half);
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-  threadgroup half Xs[BM * BK_padded];
-  threadgroup half Ws[BN * BK_padded];
-
-  const int k_start = int(tid.z) * k_partition_size;
-  x += k_start;
-  auto wl = (const device uint8_t*)w;
-  wl += k_start * bytes_per_pack / pack_factor;
-  scales += k_start / group_size;
-  biases += k_start / group_size;
-  y += int64_t(tid.z) * split_k_partition_stride;
-
-  qmm_t_fp16_precast_impl<P, group_size, bits, BM, BK, BN>(
-      (const device uint32_t*)wl, scales, biases, x, y, (const device P*)nullptr,
-      Xs, Ws, K, ld, k_partition_size, N, tid, simd_gid, simd_lid);
-}
-
 template <typename T, typename P>
 [[kernel]] void qmm_splitk_reduce(
     device T* y                 [[buffer(4)]],
@@ -1364,27 +916,8 @@ template <typename T, typename P>
       uint3, uint, uint);
 
 #define instantiate_qmm_t_splitk(gs, bm, bk, bn, b)                              \
-  instantiate_qmm_t_splitk_named(bfloat16, bfloat, gs, bm, bk, bn, b)           \
   instantiate_qmm_t_splitk_named(f32_bfloat16, float, gs, bm, bk, bn, b)
 
-instantiate_qmm_t_splitk(64, 16, 32, 32, 4)
-instantiate_qmm_t_splitk(32, 16, 32, 32, 4)
-instantiate_qmm_t_splitk(128, 16, 32, 32, 4)
-instantiate_qmm_t_splitk(64, 16, 32, 32, 8)
-instantiate_qmm_t_splitk(32, 16, 32, 32, 8)
-instantiate_qmm_t_splitk(128, 16, 32, 32, 8)
-instantiate_qmm_t_splitk(64, 32, 32, 32, 4)
-instantiate_qmm_t_splitk(32, 32, 32, 32, 4)
-instantiate_qmm_t_splitk(128, 32, 32, 32, 4)
-instantiate_qmm_t_splitk(64, 32, 32, 32, 8)
-instantiate_qmm_t_splitk(32, 32, 32, 32, 8)
-instantiate_qmm_t_splitk(128, 32, 32, 32, 8)
-instantiate_qmm_t_splitk(64, 64, 32, 32, 4)
-instantiate_qmm_t_splitk(32, 64, 32, 32, 4)
-instantiate_qmm_t_splitk(128, 64, 32, 32, 4)
-instantiate_qmm_t_splitk(64, 64, 32, 32, 8)
-instantiate_qmm_t_splitk(32, 64, 32, 32, 8)
-instantiate_qmm_t_splitk(128, 64, 32, 32, 8)
 instantiate_qmm_t_splitk(64, 8, 32, 32, 4)
 instantiate_qmm_t_splitk(32, 8, 32, 32, 4)
 instantiate_qmm_t_splitk(128, 8, 32, 32, 4)
@@ -1392,55 +925,8 @@ instantiate_qmm_t_splitk(64, 8, 32, 32, 8)
 instantiate_qmm_t_splitk(32, 8, 32, 32, 8)
 instantiate_qmm_t_splitk(128, 8, 32, 32, 8)
 
-#define instantiate_qmm_t_splitk_fp16_precast(name, ptype, bm)              \
-  template [[host_name("affine_qmm_t_splitk_fp16_precast_" #name            \
-                       "_gs_64_b_4_bm_" #bm "_bn_32")]]                      \
-  [[kernel]] void affine_qmm_t_splitk_fp16_precast<ptype, 64, 4, bm, 32, 32>(\
-      const device uint32_t*, const device bfloat*, const device bfloat*,    \
-      device ptype*, const constant int&, const constant int&, const constant int&,               \
-      const constant int&, const constant int&, const device half*,          \
-      uint3, uint, uint);
-
-instantiate_qmm_t_splitk_fp16_precast(bfloat16, bfloat, 16)
-instantiate_qmm_t_splitk_fp16_precast(bfloat16, bfloat, 32)
-instantiate_qmm_t_splitk_fp16_precast(bfloat16, bfloat, 64)
-instantiate_qmm_t_splitk_fp16_precast(f32_bfloat16, float, 16)
-instantiate_qmm_t_splitk_fp16_precast(f32_bfloat16, float, 32)
-instantiate_qmm_t_splitk_fp16_precast(f32_bfloat16, float, 64)
-instantiate_qmm_t_splitk_fp16_precast(bfloat16, bfloat, 8)
-instantiate_qmm_t_splitk_fp16_precast(f32_bfloat16, float, 8)
 
 template [[host_name("qmm_splitk_reduce_f32_bfloat16")]] [[kernel]] void
 qmm_splitk_reduce<bfloat, float>(
     device bfloat*, const constant int&, const device float*,
     const constant int&, const constant int&, uint2);
-
-template [[host_name("affine_qmm_t_bfloat16_gs_64_b_4_bm_64_bn_64_wn_4")]]
-[[kernel]] void affine_qmm_t_aligned<bfloat, 64, 4, 64, 32, 64, 2, 4>(
-    const device uint32_t*, const device bfloat*, const device bfloat*,
-    const device bfloat*, device bfloat*, const constant int&,
-    const constant int&, const constant int&, uint3, uint, uint);
-
-template [[host_name("affine_qmm_t_bfloat16_gs_64_b_4_bm_128_bn_32_wm_4")]]
-[[kernel]] void affine_qmm_t_aligned<bfloat, 64, 4, 128, 32, 32, 4, 2>(
-    const device uint32_t*, const device bfloat*, const device bfloat*,
-    const device bfloat*, device bfloat*, const constant int&,
-    const constant int&, const constant int&, uint3, uint, uint);
-
-template [[host_name("affine_qmm_t_bfloat16_gs_64_b_4_bm_64_bn_32_wm_2_wn_1")]]
-[[kernel]] void affine_qmm_t_aligned<bfloat, 64, 4, 64, 32, 32, 2, 1>(
-    const device uint32_t*, const device bfloat*, const device bfloat*,
-    const device bfloat*, device bfloat*, const constant int&,
-    const constant int&, const constant int&, uint3, uint, uint);
-
-template [[host_name("affine_qmm_t_bfloat16_gs_64_b_4_bm_64_bn_32_wm_1_wn_2")]]
-[[kernel]] void affine_qmm_t_aligned<bfloat, 64, 4, 64, 32, 32, 1, 2>(
-    const device uint32_t*, const device bfloat*, const device bfloat*,
-    const device bfloat*, device bfloat*, const constant int&,
-    const constant int&, const constant int&, uint3, uint, uint);
-
-template [[host_name("affine_qmm_t_bfloat16_gs_64_b_4_bm_32_bn_32_wm_1_wn_2")]]
-[[kernel]] void affine_qmm_t_aligned<bfloat, 64, 4, 32, 32, 32, 1, 2>(
-    const device uint32_t*, const device bfloat*, const device bfloat*,
-    const device bfloat*, device bfloat*, const constant int&,
-    const constant int&, const constant int&, uint3, uint, uint);

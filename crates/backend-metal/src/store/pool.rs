@@ -682,7 +682,7 @@ impl Pool {
     /// # Errors
     ///
     /// [`Fault::Program`] for a range outside the carve; a heap the system
-    /// refuses as [`Elastic::map_top`](crate::device::elastic::Elastic::map_top).
+    /// refuses as [`Elastic::map_ranges`](crate::device::elastic::Elastic::map_ranges).
     pub fn touch(&mut self, ranges: &[(u64, u64)]) -> Result<bool> {
         let (carve, end) = (self.carve_local(), self.bytes() - self.last_start());
         if let Some(&(at, len)) = ranges
@@ -769,31 +769,6 @@ impl Pool {
         self.back_top().inspect_err(|_| self.span = was)
     }
 
-    /// Gives back the span's segments past the top `segments`, down to what
-    /// the widest carve still takes.
-    ///
-    /// # Safety
-    ///
-    /// No frame reads the chunks given back: the caller has drained every
-    /// frame, and the runtime holds no state in them.
-    pub unsafe fn release_span(&mut self, segments: u32) -> Result<()> {
-        if segments >= self.span {
-            return Ok(());
-        }
-        self.span = segments;
-        #[cfg(target_vendor = "apple")]
-        {
-            let want = self.top_want() - self.last_start();
-            let part = self
-                .parts
-                .last_mut()
-                .expect("a pool has one buffer at least");
-            // SAFETY: the caller's contract above.
-            unsafe { part.store.unmap_top(want)? };
-        }
-        Ok(())
-    }
-
     /// Backs the span the runtime lends state, from [`Pool::top_want`] to
     /// the carve; the carve is mapped as fires touch it ([`Pool::touch`]).
     /// A heap the system refuses is [`Fault::Refused`], which the runtime
@@ -817,12 +792,6 @@ impl Pool {
                 })?;
         }
         Ok(())
-    }
-
-    /// The span's committed segments from the top.
-    #[must_use]
-    pub fn committed_span(&self) -> u32 {
-        self.span
     }
 
     /// The top's bytes, backed or not: the span from the heap seam under
@@ -1040,13 +1009,7 @@ impl Pool {
             // until all mappings succeed, then fill from the pool's old end.
             unsafe { self.hold_seam(chunks)? };
             let from = u64::from(self.committed_chunks()) * self.chunk_bytes;
-            #[cfg(not(feature = "test-slot-fill"))]
             self.zero_admitted(from, bytes - from, &grown)?;
-            #[cfg(feature = "test-slot-fill")]
-            // SAFETY: only the newly admitted bytes are filled.
-            unsafe {
-                self.poison(from, bytes - from)?
-            };
         }
         self.committed = segments;
         Ok(())
@@ -1161,30 +1124,6 @@ impl Pool {
             done += take;
         }
         Ok(())
-    }
-
-    /// Test builds (`test-slot-fill`): `len` bytes from `offset` of the
-    /// range set to 0xFF on the host, NaN in every float width
-    /// ([`super::super::device::elastic`]'s `poison`).
-    ///
-    /// # Safety
-    ///
-    /// No frame in flight reads or writes these bytes, and none committed
-    /// after this call reads them expecting what they held.
-    #[cfg(feature = "test-slot-fill")]
-    pub unsafe fn poison(&self, offset: u64, len: u64) -> Result<()> {
-        self.walk(offset, len, |part, local, _, take| {
-            #[cfg(target_vendor = "apple")]
-            {
-                // SAFETY: the caller's contract.
-                unsafe { part.store.poison(local, take) }
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                let _ = (part, local, take);
-                Err(Fault::Deviceless)
-            }
-        })
     }
 
     /// `len` bytes from `offset` of the range as host runs `(from, len,
@@ -1407,9 +1346,8 @@ mod tests {
 
     /// Committed bottom chunks past the top's heap seam lie in the top's
     /// lowest heap, which the bottom never maps itself: that heap stays
-    /// mapped for them through any unmap of the top (a lowered rung, a
-    /// released span), so their bytes still read back, as a slot file's
-    /// copy reads them, and a chunk newly committed there is cleared. An
+    /// mapped for them through any unmap of the top (a lowered rung),
+    /// so their bytes still read back, as a slot file's copy reads them, and a chunk newly committed there is cleared. An
     /// unmap gave that heap back before, under live state: the copy was
     /// refused ("mapped bytes of an elastic buffer's top") and a fire
     /// reading it read a tile with no memory behind it.
@@ -1432,7 +1370,7 @@ mod tests {
         let mut seen = [7u8; 64];
         pool.read(5 * small + (6 << 20), &mut seen)
             .expect("a chunk newly committed past the seam");
-        assert_eq!(seen, [FRESH_FILL; 64]);
+        assert_eq!(seen, [0u8; 64]);
         let (across, past) = (5 * small + (4 << 20) - 32, 5 * small + (6 << 20));
         pool.write(across, &[6u8; 64]).expect("across the seam");
         pool.write(past, &[8u8; 64]).expect("past the seam");
@@ -1447,10 +1385,6 @@ mod tests {
         assert_eq!(seen, [6u8; 64]);
         pool.read(past, &mut seen).expect("the host copy reads it");
         assert_eq!(seen, [8u8; 64]);
-        // SAFETY: nothing ran on this pool.
-        unsafe { pool.release_span(0) }.expect("no span for state");
-        pool.read(past, &mut seen).expect("still backed");
-        assert_eq!(seen, [8u8; 64]);
         // The bottom shrinks under the seam: the held heap goes back with
         // it, past what the carve keeps.
         let held = pool.held_bytes();
@@ -1460,7 +1394,7 @@ mod tests {
         assert!(pool.held_bytes() < held, "and its heaps went back");
         pool.commit_segments(2).expect("the bottom again");
         pool.read(past, &mut seen).expect("backed again");
-        assert_eq!(seen, [FRESH_FILL; 64]);
+        assert_eq!(seen, [0u8; 64]);
     }
 
     /// A carve past the activation span is refused by name and backs
@@ -1484,11 +1418,6 @@ mod tests {
         pool.cover(span).expect("the whole span is a carve");
         assert_eq!(pool.covered(), span);
     }
-
-    #[cfg(not(feature = "test-slot-fill"))]
-    const FRESH_FILL: u8 = 0;
-    #[cfg(feature = "test-slot-fill")]
-    const FRESH_FILL: u8 = 0xff;
 
     /// A commit clears on the host what its heaps held before, and never
     /// the heap bytes it maps for the first time: a placement heap is made
@@ -1546,7 +1475,7 @@ mod tests {
         }
         pool.commit_segments(3).unwrap();
         let mut byte = [0];
-        for (chunk, expected) in [(2, FRESH_FILL), (0, 0xa5), (3, 0xa5)] {
+        for (chunk, expected) in [(2, 0), (0, 0xa5), (3, 0xa5)] {
             pool.read(chunk * CHUNK, &mut byte).unwrap();
             assert_eq!(byte[0], expected, "chunk {chunk}");
         }

@@ -143,7 +143,6 @@ fn a_coalesced_row_shard_bank_stays_internal_and_keeps_the_members_scales() {
                 }
             })
             .collect(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let target = StorageTarget {
@@ -222,7 +221,6 @@ fn block_scaled_contract(factors: &str, from: &str, shape: Vec<i64>) -> ModelCon
                 Encoding::Raw(DType::Bf16),
             ),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     }
 }
@@ -255,7 +253,6 @@ fn a_sharded_block_scaled_dequant_scales_only_its_own_rank() {
                 Encoding::Raw(DType::Bf16),
             ),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let target = StorageTarget {
@@ -366,7 +363,6 @@ fn a_padded_head_dim_materializes_zeros_where_no_source_covers() {
         }],
     };
     let contract = ModelContract {
-        groups: Vec::new(),
         alignment: 1,
         tensors: vec![TensorContract::new(
             "q_proj.weight",
@@ -437,7 +433,6 @@ fn negative_plane(dir: &std::path::Path, values: &[f32]) -> Metadata {
 
 fn neg_ln_contract() -> ModelContract {
     ModelContract {
-        groups: Vec::new(),
         alignment: 1,
         tensors: vec![TensorContract::new(
             "a_log",
@@ -480,7 +475,7 @@ fn a_unary_takes_the_logarithm_of_a_negated_plane() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-const TILED_ROWS: [(usize, usize); 4] = [(32, 1024), (1024, 2048), (7168, 1024), (1024, 3584)];
+const TILED_ROWS: [(usize, usize); 2] = [(32, 1024), (64, 3584)];
 
 fn tiled_codes(dir: &std::path::Path, rows: usize, k: usize) -> Metadata {
     let mut bytes = vec![0u8; rows * k / 2];
@@ -535,7 +530,6 @@ fn the_tiled_repack_is_the_documented_permutation_at_every_shipped_shape() {
         let metadata = tiled_codes(&dir, rows, k);
         let banded = rows.div_ceil(BAND) * BAND;
         let contract = ModelContract {
-            groups: Vec::new(),
             alignment: 1,
             tensors: vec![TensorContract::new(
                 "proj.tiled",

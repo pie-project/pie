@@ -190,7 +190,7 @@ impl Shell {
         self.pipelines.save_archive(path)
     }
 
-    /// Seals the pipelines built ([`Shell::warm_pipelines`]), with every
+    /// Seals the pipelines built ([`Shell::warm_pipelines_over`]), with every
     /// fixed pipeline beside them (`crate::kernels_metal::runtime::fixed_pipelines`:
     /// a beam group's head step and copies, and on a load buffering
     /// recurrent rows its row copies, carried scans and the prompt scans
@@ -269,31 +269,6 @@ impl Shell {
         self.weights_read.take()
     }
 
-    /// The step set the runtime's builder forms over this load
-    /// ([`engine::StepShapes::of`] of [`engine::StepRules::runtime`] over the
-    /// load's own facts), for a walk the load request did not hand one.
-    #[must_use]
-    pub fn step_shapes(&self) -> engine::StepShapes {
-        engine::StepShapes::of(
-            &engine::StepRules::runtime(),
-            &engine::StepFacts::of(
-                &self.pool_chunk_facts(),
-                self.budgets.tokens.max_lanes,
-                self.budgets.tokens.max_tokens,
-                u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budgets.tokens))
-                    .unwrap_or(u32::MAX),
-                engine::Attachments::default(),
-            ),
-        )
-    }
-
-    /// [`Shell::warm_pipelines_over`] the runtime's set over this load
-    /// ([`Shell::step_shapes`]).
-    pub fn warm_pipelines(&mut self) -> Result<(u32, u64)> {
-        let steps = self.step_shapes();
-        self.warm_pipelines_over(&steps)
-    }
-
     /// Builds, before ready, every pipeline a step of `steps` dispatches:
     /// each shape in the set's order, smallest first, at
     /// its rung, under its treatment's verbs, at the rows its span reaches
@@ -305,6 +280,7 @@ impl Shell {
     /// refused). Metal records no bodies: every shape is walked, none eager.
     pub fn warm_pipelines_over(&mut self, steps: &engine::StepShapes) -> Result<(u32, u64)> {
         use engine::frame::Shell as FrameShell;
+        self.device.says_compiling();
         let before = self.pipelines.compiled();
         // As few lanes as hold a fire's rows, from seat 0: a fire's matmul
         // tiles follow its rows, its attention one row a lane (a one-row

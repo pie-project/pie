@@ -1,14 +1,14 @@
 #![cfg(feature = "device")]
 
+use crate::common::Lcg;
 use std::path::{Path, PathBuf};
 
 use crate::common::bf16_bits;
 use backend_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+use poem::{Dtype, Input, Platform, Weight, ops};
 use poem_compiler::Budget;
-use poem_ir::GluAct;
-use poem_ir::{Binding, Trace};
+use poem_ir::{GluAct, Trace};
 
 const VOCAB: u32 = 1000;
 // The packed gate-up plane decodes to 16 MiB of bf16 and the down plane to
@@ -37,11 +37,7 @@ impl Micro {
     }
 }
 
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Micro {
     fn forward(&self, inputs: Input) {
         let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
         let act = ops::linear::glu(
@@ -55,26 +51,6 @@ impl ForwardHybrid for Micro {
         let h = ops::linear::matmul(&act, &self.down);
         let logits = ops::linear::lm_head(&h, &self.head);
         poem::output("logits", &logits, None);
-    }
-}
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0
-    }
-
-    fn code(&mut self) -> u8 {
-        ((self.next() >> 33) & 0xF) as u8
-    }
-
-    fn unit(&mut self) -> f32 {
-        ((self.next() >> 33) as f32 / (1u64 << 31) as f32) - 0.5
     }
 }
 
@@ -148,26 +124,18 @@ fn write_checkpoint(path: &Path) {
         .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
 }
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Fixture {
     trace: Trace,
     contract: ModelContract,
     container: PathBuf,
-    _dir: Scratch,
+    _dir: tempfile::TempDir,
 }
 
 fn fixture() -> Fixture {
-    let trace = trace_hybrid("swiglu-affine-micro", &Micro::new(), Platform::Cuda);
-    let dir = std::env::temp_dir().join(format!("pie-swiglu-tile-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
+    let trace =
+        crate::common::recorded("swiglu-affine-micro", |inputs| Micro::new().forward(inputs));
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     let container = dir.join("micro.zt");
     write_checkpoint(&container);
     let source = ztensor::Source::open(&container).expect("the fixture opens");
@@ -178,38 +146,26 @@ fn fixture() -> Fixture {
         trace,
         contract,
         container,
-        _dir: Scratch(dir),
+        _dir: scratch,
     }
 }
 
 fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<(Vec<f32>, Vec<u64>)> {
     let ceiling = TOKENS.next_multiple_of(PAGE);
     let mut shell = Shell::load(Boot {
-        trace: fixture.trace.clone(),
-        contract: &fixture.contract,
-        checkpoint: &fixture.container,
-        budget: Budget::new(1, ceiling),
-        patches: None,
-        voxels: None,
-        page_size: PAGE,
-        context: ceiling,
-        slots: 1,
-        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
-        allowance: engine::Allowance::WHOLE,
-        context_declared: false,
-        ordinal: 0,
         // Eager: the fold is read off the walk, not a recorded body.
         knobs: Knobs {
             pin: Some((Graphs::Off, None)),
             ..knobs
         },
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
-        residency: backend_cuda::experts::Plan::default(),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            fixture.trace.clone(),
+            &fixture.contract,
+            &fixture.container,
+            Budget::new(1, ceiling),
+            ceiling,
+            1,
+        )
     })?;
     shell.open(0).expect("slot 0 opens");
     let prompt: Vec<u32> = (0..TOKENS).map(|t| (t * 7 + 11) % VOCAB).collect();
@@ -221,34 +177,15 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<(Vec<f32>, Vec<
     Ok((rows.remove(0), shell.decoded_tiles().to_vec()))
 }
 
-/// A fused gate-up projection whose fused kernel passes on a quantised bank
-/// runs its matmul through the decoded tile, as the unfused matmul did: the
-/// tile is sized to the packed plane, not only to the planes plain linears
-/// read.
+/// The matmul of a gated pair over a quantized bank decodes its weight into
+/// the tile whether or not the pair is folded: the tile is sized to the packed
+/// plane, not only to the planes plain linears read.
 #[test]
 fn a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane() {
     if !crate::common::require_device() {
         return;
     }
     let fixture = fixture();
-
-    let catalog = poem_compiler::kernels::catalog_for_forms(&[("fused.matmul_glu", "")]);
-    let fused = poem_compiler::fuse::select::annotate_specs(
-        fixture.trace.clone(),
-        &catalog,
-        &std::collections::BTreeMap::new(),
-    );
-    assert!(
-        fused.covers.iter().any(|c| c.candidates.iter().any(|cand| {
-            matches!(cand.binding, Binding::Pack(_))
-                && cand
-                    .call
-                    .as_ref()
-                    .is_some_and(|call| call.symbol == "fused.matmul_glu")
-        })),
-        "the gate-up matmul and the swiglu over it form one cover"
-    );
-
     let (folded, tiles) = fire(&fixture, Knobs::default()).expect("the folded pair serves");
     let (apart, apart_tiles) = fire(
         &fixture,

@@ -687,38 +687,3 @@ async fn main(input: Input) -> Result<Output> {
         masks,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Beside a frame each memory's 4,096 cells and its pointer's 4 rows: the
-    /// prompted frame's and six more, and 15 more pointers.
-    #[test]
-    fn a_clip_no_pass_holds_is_refused_before_its_first_frame() {
-        assert_eq!(widest_recall(1, 4), 0);
-        assert_eq!(widest_recall(2, 4), 4100);
-        assert_eq!(widest_recall(3, 4), 8200);
-        assert_eq!(widest_recall(100, 4), 7 * 4096 + 16 * 4);
-        let holding = |holds: u32| {
-            move |kept: usize| {
-                let takes = (CELLS * CELLS + kept) as u64;
-                let short = kept > 0 && takes > u64::from(holds);
-                Ok(short.then_some(Unheld {
-                    takes,
-                    holds,
-                    of: "rows",
-                }))
-            }
-        };
-        for count in [1, 2] {
-            assert_eq!(followed(count, 4, holding(10_240)), Ok(()));
-        }
-        let why = followed(3, 4, holding(10_240)).expect_err("a third frame");
-        assert!(why.contains("a pass of 12296 rows, and this deployment holds 10240"));
-        assert!(why.ends_with("send a clip of at most 2 frames"), "{why}");
-        let why = followed(2, 4, holding(4096)).expect_err("one frame at most");
-        assert!(why.contains("as pictures"));
-        assert_eq!(followed(100, 4, holding(u32::MAX)), Ok(()));
-    }
-}

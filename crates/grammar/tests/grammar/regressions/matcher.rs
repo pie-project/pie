@@ -6,16 +6,9 @@ use ::grammar::grammar::Grammar;
 use ::grammar::matcher::GrammarMatcher;
 use tokenizer::Tokenizer;
 
-#[test]
-fn matcher_every_case() {
-    more_than_eight_nullable_rules_complete_at_one_position();
-    shared_compiled_grammar_keeps_stop_tokens_matcher_local();
-    stop_token_rollback_is_one_history_step();
-    a_repeat_that_opens_a_choice_leads_only_into_it();
-}
-
 /// Each repeat form first in an alternative, alone and under an outer repeat:
 /// a turn of it was once followed by the other alternative.
+#[test]
 fn a_repeat_that_opens_a_choice_leads_only_into_it() {
     for (source, takes, refuses) in [
         (
@@ -52,6 +45,7 @@ fn a_repeat_that_opens_a_choice_leads_only_into_it() {
     }
 }
 
+#[test]
 fn more_than_eight_nullable_rules_complete_at_one_position() {
     let grammar = Grammar::from_ebnf(
         r#"
@@ -75,6 +69,7 @@ i ::= "" | "i" i
     assert!(matcher.can_terminate());
 }
 
+#[test]
 fn shared_compiled_grammar_keeps_stop_tokens_matcher_local() {
     let grammar = Arc::new(Grammar::from_ebnf(r#"root ::= """#, "root").unwrap());
     let tokenizer = Arc::new(Tokenizer::from_vocab(&[
@@ -96,6 +91,7 @@ fn shared_compiled_grammar_keeps_stop_tokens_matcher_local() {
     assert!(get_bit(&second_mask, 2));
 }
 
+#[test]
 fn stop_token_rollback_is_one_history_step() {
     let grammar = Arc::new(Grammar::from_ebnf(r#"root ::= "a""#, "root").unwrap());
     let tokenizer = Arc::new(Tokenizer::from_vocab(&[

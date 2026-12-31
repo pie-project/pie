@@ -4,30 +4,23 @@
 //! pack's `fused.rmsnorm`: each row answers on the device what the host
 //! answers of it.
 
-use crate::common_dit::{Rig, WIDTH, Weights, attach, lane};
+use crate::common::Weights;
+use crate::common_dit::{Rig, WIDTH, attach, lane};
 use poem::ops::elemwise::{rmsnorm, rmsnorm_per_head};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+use poem::{Dtype, Input, Weight, ops};
 use poem_ir::InputAxis;
 
 const HEAD: u32 = 16;
 const EPS: f32 = 1e-5;
 
-struct Norms;
-
-impl ForwardHybrid for Norms {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
-    fn forward(&self, inputs: Input) {
-        let x = inputs.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
-        let _t = inputs.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
-        let x = ops::elemwise::cast(&x, Dtype::F32);
-        let row = Weight::sym("row.weight", [u64::from(WIDTH)], Dtype::F32);
-        let head = Weight::sym("head.weight", [u64::from(HEAD)], Dtype::F32);
-        let y = rmsnorm_per_head(&rmsnorm(&x, &row, EPS), &head, HEAD, EPS);
-        poem::output("velocity", &ops::elemwise::cast(&y, Dtype::Bf16), None);
-    }
+fn norms(inputs: Input) {
+    let x = inputs.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
+    let _t = inputs.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
+    let x = ops::elemwise::cast(&x, Dtype::F32);
+    let row = Weight::sym("row.weight", [u64::from(WIDTH)], Dtype::F32);
+    let head = Weight::sym("head.weight", [u64::from(HEAD)], Dtype::F32);
+    let y = rmsnorm_per_head(&rmsnorm(&x, &row, EPS), &head, HEAD, EPS);
+    poem::output("velocity", &ops::elemwise::cast(&y, Dtype::Bf16), None);
 }
 
 fn norm(x: &[f32], w: &[f32]) -> Vec<f32> {
@@ -41,7 +34,7 @@ fn an_f32_rmsnorm_answers_what_the_host_answers() {
     if !crate::common::require_device() {
         return;
     }
-    let plan = trace_hybrid("norms", &Norms, Platform::Cuda);
+    let plan = crate::common::recorded("norms", norms);
     let weights = Weights::random(&plan, 11);
     let mut rig = Rig::load_plan(plan, &weights, 32, vec![32]);
     let rows = 5u32;

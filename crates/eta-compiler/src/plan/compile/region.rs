@@ -38,30 +38,9 @@ pub struct Region {
     pub row_alias: Option<(u32, u64)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PartitionKind {
-    Singleton = 0,
-    Fused = 1,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionPartition {
-    pub kind: PartitionKind,
     pub regions: Vec<Region>,
-    pub whole_stage_fallback: bool,
-}
-
-pub(crate) fn singleton_partition(stage: &NormalizedStage, index: &StageIndex) -> RegionPartition {
-    let regions = (0..stage.ops.len() as u32)
-        .map(NodeIndex)
-        .map(|node| build_region(stage, index, vec![node], region_kind_for_node(stage, node)))
-        .collect();
-    RegionPartition {
-        kind: PartitionKind::Singleton,
-        regions,
-        whole_stage_fallback: false,
-    }
 }
 
 /// The most cells of a value one block covers in a single pass, a thread a
@@ -215,11 +194,7 @@ pub(crate) fn fused_partition(
         generated.push(node);
     }
     flush_generated_run(stage, index, &mut regions, &mut generated, &mut run, alias);
-    RegionPartition {
-        kind: PartitionKind::Fused,
-        regions,
-        whole_stage_fallback: false,
-    }
+    RegionPartition { regions }
 }
 
 /// Whether `node` would read a value whole that the run reads or writes by

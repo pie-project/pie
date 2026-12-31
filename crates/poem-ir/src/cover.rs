@@ -56,7 +56,6 @@ pub struct SynthSite {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<RegionRead>,
     /// Row width for `Binding::SynthRegion`.
-    #[serde(default)]
     pub width: u32,
     /// Optional paged cache written by `Binding::SynthAnchored` / `Binding::SynthEpilogue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,14 +148,6 @@ impl BindingAbi {
     pub fn capture_safe() -> Self {
         Self {
             params: vec![RowSource::BucketRows, RowSource::DeviceWindowPtr],
-        }
-    }
-
-    /// Eager-only ABI baking host-side [`HostLiveRows`] into kernel arguments.
-    #[must_use]
-    pub fn eager_host_live() -> Self {
-        Self {
-            params: vec![RowSource::HostLiveRows],
         }
     }
 
@@ -381,17 +372,6 @@ impl BoundCall {
             .unwrap_or_else(|| panic!("`{}` missing attr slot {slot}", self.symbol))
     }
 
-    /// Nulls out any output slot whose SSA value was proven dead (`Placement::Elided`).
-    pub fn elide_outputs(&mut self, elided: &[bool]) {
-        for slot in &mut self.outs {
-            if let Some(v) = *slot
-                && elided.get(v.0 as usize).copied().unwrap_or(false)
-            {
-                *slot = None;
-            }
-        }
-    }
-
     /// Deterministic 64-bit FNV-1a digest of `(symbol, alt, ins, outs, attrs)`.
     #[must_use]
     pub fn digest(&self) -> u64 {
@@ -440,7 +420,6 @@ pub struct Realization {
     pub mode: ExecCapability,
     pub binding: Binding,
     /// Whether this realization may decline at runtime and fall back to children.
-    #[serde(default)]
     pub may_decline: bool,
     /// Static scratch / step-plan buffer requirements carved into the Arena at `load()`.
     #[serde(default, skip_serializing_if = "crate::kernel::ScratchSpec::is_empty")]
@@ -735,7 +714,7 @@ pub fn is_class_total(cover: &Cover, classes: &ClassTable) -> bool {
         return true;
     }
 
-    // Exhaustive non-declining BucketRange table (`by_bucket_rows` with `otherwise`).
+    // Exhaustive non-declining BucketRange table.
     let mut ranges: Vec<(u32, Option<u32>)> = cover
         .candidates
         .iter()
@@ -1035,47 +1014,6 @@ pub fn requires_device_resident(trace: &Trace, param: u32) -> bool {
         }
     }
     false
-}
-
-/// Resolves elided SSA values (`elided_values(trace, classes)`) into `None` on
-/// every `Realization::call` output slot so backends check `call.opt_out(slot)`
-/// once without separate written/unwritten dispatch paths.
-pub fn resolve_elided_outputs(trace: &mut Trace, classes: &ClassTable) {
-    let elided = elided_values(trace, classes);
-    for cover in &mut trace.covers {
-        for cand in &mut cover.candidates {
-            if let Some(call) = &mut cand.call {
-                call.elide_outputs(&elided);
-            }
-        }
-    }
-}
-
-/// Deterministic digest of all `(cover.span, cand.call)` bindings on `trace`.
-#[must_use]
-pub fn covers_digest(trace: &Trace) -> u64 {
-    fn mix(h: &mut u64, bytes: &[u8]) {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    mix(&mut h, &(trace.covers.len() as u32).to_le_bytes());
-    for cover in &trace.covers {
-        mix(&mut h, &cover.span.start.to_le_bytes());
-        mix(&mut h, &cover.span.end.to_le_bytes());
-        mix(&mut h, &(cover.candidates.len() as u32).to_le_bytes());
-        for cand in &cover.candidates {
-            if let Some(call) = &cand.call {
-                mix(&mut h, &[1]);
-                mix(&mut h, &call.digest().to_le_bytes());
-            } else {
-                mix(&mut h, &[0]);
-            }
-        }
-    }
-    h
 }
 
 #[cfg(test)]

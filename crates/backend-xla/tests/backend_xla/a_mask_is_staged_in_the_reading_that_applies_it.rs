@@ -2,10 +2,8 @@
 //! canvas does, loads, and a lane stating one fires within what the load
 //! sized. Over a dry device: every fire is staged and lowered, none is run.
 
-use std::path::Path;
-
 use backend_xla::dit::InputCell;
-use backend_xla::{Boot, DeviceBoot, Fault, Lane, Seated, Shell};
+use backend_xla::{Fault, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
@@ -23,30 +21,13 @@ fn shell(name: &str) -> Shell {
             .expect("the paging lays out");
     let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
     let voxels = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 8);
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        groups: Vec::new(),
-        factors: Default::default(),
-    };
-    Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: Budget::new(8, 256),
-            patches: None,
-            page_size: PAGE,
-            context: CONTEXT,
-            slots: SLOTS,
-            kv_budget: Some(kv_budget),
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: Some(&engine::StepRules::runtime()),
-        },
-        voxels,
-        false,
-    )
+    crate::common::dry(trace, Budget::new(8, 256), voxels, |boot| {
+        boot.page_size = PAGE;
+        boot.context = CONTEXT;
+        boot.slots = SLOTS;
+        boot.kv_budget = Some(kv_budget);
+        boot.steps = Some(crate::common::rules());
+    })
     .unwrap_or_else(|why| panic!("{name} loads: {why}"))
 }
 

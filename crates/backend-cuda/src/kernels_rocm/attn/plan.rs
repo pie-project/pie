@@ -535,7 +535,6 @@ pub fn upload(ctx: &Ctx, op: &'static str, bytes: &[u8], int_ptr: u64) -> Result
                 int_ptr as usize as *mut core::ffi::c_void,
                 from.cast(),
                 bytes.len(),
-                crate::kernels_cuda::hip::Direction::HostToDevice,
                 ctx.stream(),
             )
         }

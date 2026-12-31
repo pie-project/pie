@@ -16,14 +16,12 @@ pub(crate) mod beam;
 pub mod boot;
 pub mod chip;
 pub mod chunks;
-pub mod comm_shm;
 pub mod device;
 pub mod diag;
 mod dispatch;
 pub mod encode;
 mod error;
 pub mod experts;
-pub mod floor;
 #[path = "kernels_metal/lib.rs"]
 pub mod kernels_metal;
 pub mod weight_store;
@@ -32,7 +30,6 @@ pub mod decoded;
 pub(crate) mod feeds;
 pub mod inputs;
 mod keepalive;
-pub mod layout_abi;
 mod legs;
 pub mod mapping;
 pub mod mask;
@@ -91,7 +88,7 @@ pub fn admit(trace: poem_ir::Trace) -> Result<()> {
     dispatch::admit(&poem_exec::a16(trace))
 }
 
-/// The built-in kernel specs this backend implements (`kernels/metal/optim.star`).
+/// The built-in kernel specs this backend implements (`kernels/metal/**/*.poem`).
 #[must_use]
 pub fn specs() -> &'static [poem_ir::KernelSpec] {
     poem_compiler::kernels::builtin_specs("metal")
@@ -105,56 +102,8 @@ pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
 
 #[cfg(test)]
 mod tests {
-    /// The formats each program is swept at.
-    const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
-        (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
-        (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
-    ];
-
-    /// A part and each kind of drafter, each on a small program that has it. No
-    /// split: this backend has one device, and refuses the collectives one names.
-    const ROWS: &[&str] = &[
-        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
-        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
-        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
-        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-        "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
-        "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
-    ];
-
-    /// Every cover symbol this backend's catalog forms on a catalog deployment is
-    /// one its dispatch fires.
-    #[test]
-    fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
-        let mut refused = std::collections::BTreeSet::new();
-        let catalog = super::catalog();
-        for row in
-            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS))
-        {
-            let trace = row.trace(poem_ir::Platform::Metal);
-            let covered = poem_compiler::fuse::select::annotate_specs(
-                trace,
-                &catalog,
-                &std::collections::BTreeMap::new(),
-            );
-            for cover in &covered.covers {
-                for cand in &cover.candidates {
-                    if let Some(call) = &cand.call
-                        && crate::dispatch::refuses_symbol(&call.symbol)
-                    {
-                        refused.insert(format!("{}: {}", row.name, call.symbol));
-                    }
-                }
-            }
-        }
-        assert!(refused.is_empty(), "formed, then refused: {refused:?}");
-    }
-
-    /// Regression checks for the Metal regressions:
-    /// 1. `deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16` must compile cleanly without
-    ///    `HeterogeneousCover` across multi-output covers.
-    /// 2. `qwen3(size=0p6b)-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
-    ///    must alias `y_out` in-place onto `y` (0 copies per layer).
+    /// A cover of several outputs compiles, each output with a slot of its
+    /// own; and a residual stream's norm keeps the stream in place.
     #[test]
     fn metal_mxfp4_compiles_and_qwen3_residual_stream_is_in_place() {
         let catalog = super::catalog();
@@ -177,7 +126,7 @@ mod tests {
         let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile).expect(
             "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
         );
-        // F1 regression: every non-aliased `BoundCall::outs` of `fused.hc_gates`
+        // Every non-aliased `BoundCall::outs` of `fused.hc_gates`
         // (including dead outputs like `x = v212` or `post`/`comb`) must receive
         // a concrete Arena slot rather than `Placement::Elided`.
         let hc_gates_covers: Vec<_> = covered
@@ -252,7 +201,7 @@ mod tests {
         );
     }
 
-    /// F3 regression: under non-destructive `Cover`, `ane::banks::mlps` claims
+    /// `ane::banks::mlps` claims
     /// dense SwiGLU `(gate_up, down)` weights and `ane::banks::is_claimed_by_mlp`
     /// excludes them from `ane::banks::projections` so `Key::Projection` never
     /// overwrites `Key::Mlp` in `ane::private::Private::keys`.
@@ -308,7 +257,7 @@ mod tests {
         let row = poem_compiler::catalog::deployment("gemma4(size=e2b)-bf16-kv-bf16")
             .expect("gemma4(size=e2b)-bf16-kv-bf16 in catalog");
         let mut trace = row.trace(poem_ir::Platform::Metal);
-        poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+        poem_compiler::regime::desugar_with_defaults(&mut trace)
             .expect("gemma4(size=e2b) regime desugar");
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,

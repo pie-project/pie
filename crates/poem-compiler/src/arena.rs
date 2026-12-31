@@ -992,45 +992,6 @@ pub fn columns(
     Ok(placements)
 }
 
-/// Returns `(blind_1d_bytes, shared_2d_bytes)` for evaluating 2D Class Aliasing.
-pub fn carve_blind_vs_shared(
-    trace: &Trace,
-    budgets: &Budgets,
-    classes: &ClassTable,
-    conc: &Concurrency,
-) -> Result<(u64, u64), Error> {
-    let mut placements = columns(trace, budgets, classes, conc)?;
-    let (mut spans, live_in) = lives(trace, &placements, classes);
-    outlive_the_region(trace, conc, &mut spans);
-    let stacks = stacks(trace, &placements);
-    let by_clip = by_clip_rooted(trace, &placements);
-    let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, None);
-    let mut conservative = placements.clone();
-    let mut scratch_blind = cover_scratch_init.clone();
-    let blind = place(
-        &mut conservative,
-        &mut scratch_blind,
-        &by_clip,
-        &spans,
-        &live_in,
-        &stacks,
-        conc,
-        Columns::PerValue,
-    );
-    let mut scratch_shared = cover_scratch_init;
-    let shared = place(
-        &mut placements,
-        &mut scratch_shared,
-        &by_clip,
-        &spans,
-        &live_in,
-        &stacks,
-        conc,
-        Columns::Shared,
-    );
-    Ok((blind, shared))
-}
-
 fn carve_filtered(
     trace: &Trace,
     budgets: &Budgets,
@@ -1422,14 +1383,6 @@ pub fn voxel_ceilings(
                 .then(|| (u64::from(max_voxels) * u64::from(d.max(1)) / u64::from(n.max(1))).max(1))
         })
         .collect()
-}
-
-/// The widest voxel value rows a fire of `tokens` token rows of a class
-/// needs, where its tokens are patches of `volume` voxels and it grows them
-/// by `growth`: the voxels its patches cover, grown.
-#[must_use]
-pub fn voxels_for_patches(tokens: u32, volume: u32, (n, d): (u32, u32)) -> u64 {
-    (u64::from(tokens) * u64::from(volume) * u64::from(n)).div_ceil(u64::from(d.max(1)))
 }
 
 /// Each class's growth as the arena carves it at `ladder`: a class the

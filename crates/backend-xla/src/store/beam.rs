@@ -50,13 +50,6 @@ pub fn fault_sets(layout: Layout) -> i64 {
     layout.frames.max(1) + 1
 }
 
-/// Where fire `t`'s faults lie among a group's results (words).
-#[must_use]
-pub fn faults_at(layout: Layout, fire: u64) -> i64 {
-    let set = (fire % fault_sets(layout) as u64) as i64;
-    layout.lanes * layout.cap + layout.lanes + set * layout.lanes
-}
-
 /// The rows a group's `Instance` run holds: its state's, then its results'.
 #[must_use]
 pub fn run_rows(layout: Layout) -> i64 {

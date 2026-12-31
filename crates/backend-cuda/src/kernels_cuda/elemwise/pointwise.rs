@@ -4,7 +4,7 @@
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, Ctx, Fire, Launch, dtype_dispatch, flat_wide, kernel, nonzero, refuse, stated,
+    Arg, Ctx, Fire, Launch, dtype_dispatch, flat_wide, kernel, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -108,64 +108,11 @@ pub fn scale_scalar(ctx: &Ctx, x: Tensor, s: Tensor, o: &mut Tensor) -> Result<(
     )
 }
 
-pub fn add_bias(ctx: &Ctx, bias: Tensor, out: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.add_bias";
-    let t = dtype_dispatch!(OP, out.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    let tb = dtype_dispatch!(OP, bias.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    nonzero(OP, "rows", out.rows)?;
-    let width = stated(OP, nonzero(OP, "the biased row's width", out.width)?)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            POINTWISE,
-            &format!("::pie::elemwise::add_bias<{t}, {tb}>"),
-        ))
-        .apply(route_rows(out.rows, out.width)),
-        &[out.arg(), bias.arg(), width.arg(), ctx.stage()],
-    )
-}
-
 const BLOCK: u32 = 256;
-
-pub fn silu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.unary", "0", x, o)
-}
 
 /// GELU through erf.
 pub fn gelu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
     fire_unary(ctx, "elemwise.unary", "3", x, o)
-}
-
-/// SnakeBeta over `x` in place, `alpha` and `beta` (f32 logs) a channel each.
-pub fn snake(ctx: &Ctx, alpha: Tensor, beta: Tensor, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.snake";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    for p in [alpha, beta] {
-        if p.dtype != Dtype::F32 || p.elements() < u64::from(x.width) {
-            return Err(refuse(
-                OP,
-                format!(
-                    "a parameter of {} {:?} for {} channels",
-                    p.elements(),
-                    p.dtype,
-                    x.width
-                ),
-            ));
-        }
-    }
-    let (launch, n) = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(POINTWISE, &format!("::pie::elemwise::snake<{t}>"))).apply(launch),
-        &[
-            x.arg(),
-            alpha.arg(),
-            beta.arg(),
-            n.arg(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
 }
 
 fn fire_unary(
@@ -202,91 +149,6 @@ fn fire_unary(
             o.arg(),
             (n as i64).arg(),
             stated(op, o.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn clamp(ctx: &Ctx, lo: f32, hi: f32, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.clamp";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    if !(lo <= hi) {
-        return Err(refuse(
-            OP,
-            format!(
-                "the bounds {lo} and {hi} cross, and a clamp between them is the constant {hi}"
-            ),
-        ));
-    }
-    let n = x.elements();
-    let lanes = u32::try_from(n).map_err(|_| {
-        refuse(
-            OP,
-            format!("{n} elements do not fit a 32-bit launch extent"),
-        )
-    })?;
-    nonzero(OP, "the element count", lanes)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(POINTWISE, &format!("::pie::elemwise::clamp<{t}>")))
-            .apply(Launch::flat(lanes, BLOCK)),
-        &[
-            x.arg(),
-            lo.arg(),
-            hi.arg(),
-            n.arg(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn clamp_learned(ctx: &Ctx, lo: Tensor, hi: Tensor, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.clamp";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    for (what, bound) in [("lower", lo), ("upper", hi)] {
-        if bound.dtype != x.dtype {
-            return Err(refuse(
-                OP,
-                format!(
-                    "the {what} bound is {:?} and the rows it clamps are {:?}; a learned bound \
-                     rides the activation's element",
-                    bound.dtype, x.dtype
-                ),
-            ));
-        }
-        if bound.elements() != 1 {
-            return Err(refuse(
-                OP,
-                format!(
-                    "the {what} bound is a {} x {} plane, and this clamp reads one scalar",
-                    bound.rows, bound.width
-                ),
-            ));
-        }
-    }
-    let n = x.elements();
-    let lanes = u32::try_from(n).map_err(|_| {
-        refuse(
-            OP,
-            format!("{n} elements do not fit a 32-bit launch extent"),
-        )
-    })?;
-    nonzero(OP, "the element count", lanes)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            POINTWISE,
-            &format!("::pie::elemwise::clamp_learned<{t}>"),
-        ))
-        .apply(Launch::flat(lanes, BLOCK)),
-        &[
-            x.arg(),
-            lo.arg(),
-            hi.arg(),
-            n.arg(),
-            stated(OP, x.width)?.arg(),
             ctx.stage(),
         ],
     )

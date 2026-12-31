@@ -172,9 +172,12 @@ def read_safetensors(b, s, c, layout, cut, shallow):
         else:
             read(ple.model_proj, name)
         read(ple.model_norm.w, at("per_layer_projection_norm.weight"))
+        # The table holds every layer of the release in a row, as many columns
+        # as the projection beside it has rows.
+        row = shape(name, assumed = ple.model_proj.shape)[0] if has(name) else rows
         for l, p in enumerate(ple.per_layer):
             n = lambda leaf: "{}layers.{}.{}".format(layout.trunk, l, leaf)
-            b.read_columns(p.table, at("embed_tokens_per_layer.weight"), l * c.ple_dim, c.ple_dim)
+            b.read_columns(p.table, at("embed_tokens_per_layer.weight"), l * c.ple_dim, c.ple_dim, row = row)
             read(p.gate, n("per_layer_input_gate.weight"))
             read(p.proj, n("per_layer_projection.weight"))
             read(p.norm.w, n("post_per_layer_input_norm.weight"))

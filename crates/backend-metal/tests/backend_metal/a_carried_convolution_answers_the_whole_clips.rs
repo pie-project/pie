@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A causal convolution over a clip cut into fires, each reading the frames
 //! the last one left, answers the host's over the clip whole: two clips of
 //! different planes a fire, of one frame and of more than the taps reach, on
@@ -14,10 +13,10 @@ use poem_ir::{Dtype, PadMode};
 
 #[test]
 fn a_carried_convolution_answers_the_whole_clips() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     let upload = |bytes: &[u8]| {

@@ -180,37 +180,6 @@ __global__ __launch_bounds__(256) void mla_absorb(
         win, by_rows(x, ldx), w, by_rows(y, ldy), tokens, n, k, ldx, ldy, wstride);
 }
 
-// kv_a's [latent | rope] row: the latent RMS-normed into kv_c, the rope
-// half copied into k_pe. One block per row.
-template <class T, int BLOCK>
-__device__ __forceinline__ void mla_latents_rows(
-    Live live, const T* __restrict__ kv_a, const T* __restrict__ weight, T* __restrict__ kv_c,
-    T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps) {
-    if (live.past<long long>(blockIdx.x)) return;
-    const long long n = blockIdx.x;
-    const T* row = kv_a + n * src_row_stride;
-    for (int d = threadIdx.x; d < rope; d += BLOCK) k_pe[n * rope + d] = row[kv_lora + d];
-
-    __shared__ float smem[BLOCK / kWave];
-    float local = 0.f;
-    for (int d = threadIdx.x; d < kv_lora; d += BLOCK) {
-        const float v = to_f32(row[d]);
-        local += v * v;
-    }
-    const float inv = rsqrtf(block_sum(local, smem) / static_cast<float>(kv_lora) + eps);
-    for (int d = threadIdx.x; d < kv_lora; d += BLOCK)
-        kv_c[n * kv_lora + d] = from_f32<T>(to_f32(row[d]) * inv * to_f32(weight[d]));
-}
-
-template <class T, int BLOCK>
-__global__ __launch_bounds__(BLOCK) void mla_latents(
-        const T* __restrict__ kv_a, const T* __restrict__ weight, T* __restrict__ kv_c,
-        T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps, FireWindow win) {
-    windowed<&mla_latents_rows<T, BLOCK>>(
-        win, by_rows(kv_a, src_row_stride), weight, by_rows(kv_c, kv_lora), by_rows(k_pe, rope),
-        kv_lora, rope, src_row_stride, eps);
-}
-
 // The request a ragged row `t` belongs to: the last r with indptr[r] <= t.
 __device__ __forceinline__ int request_of(const i32* __restrict__ indptr, int requests, int t) {
     int lo = 0, hi = requests - 1;

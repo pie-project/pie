@@ -9,7 +9,7 @@ use crate::error::{Error, OrOverflow, Result};
 use crate::extent::{Extent, Rect};
 use crate::file::{Metadata, RawTensor, Sources};
 use crate::plan::geometry::{
-    full_dest_extent, repack_stage_bytes, storage_extent_for_shape, strided_physical_source_bytes,
+    full_dest_extent, storage_extent_for_shape, strided_physical_source_bytes,
 };
 use crate::plan::{
     BufferDecl, CheckpointFileDecl, CodedSpec, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
@@ -34,22 +34,9 @@ pub fn build(
     contract: &ModelContract,
     target: StorageTarget,
 ) -> Result<LoadPlan> {
-    build_instance(metadata, contract, target, None)
-}
-
-pub fn build_instance(
-    metadata: &Metadata,
-    contract: &ModelContract,
-    target: StorageTarget,
-    instance: Option<u32>,
-) -> Result<LoadPlan> {
     let sources = Sources::new(metadata).stating(&contract.factors);
     let partition = Partition::new(target.tp_rank, target.tp_size);
     let resolver = Resolver::new(&sources, partition).for_expert_rank(target.ep_rank);
-    let resolver = match instance {
-        Some(index) => resolver.for_instance(index),
-        None => resolver,
-    };
     let mut builder = Builder {
         sources: &sources,
         program: LoadPlan::empty(target),
@@ -414,9 +401,7 @@ impl Builder<'_> {
             | Expr::Concat { .. }
             | Expr::Transmute { .. }
             | Expr::Shard { .. }
-            | Expr::Experts { .. }
-            | Expr::SrcIndexed(_)
-            | Expr::Select { .. } => (self.affine(&expr, &decl)?, decl),
+            | Expr::Experts { .. } => (self.affine(&expr, &decl)?, decl),
         };
 
         check_declared_encoding(contract, &decl)?;
@@ -540,18 +525,6 @@ impl Builder<'_> {
     }
 
     fn check_declared_shape(&mut self, contract: &TensorContract) -> Result<()> {
-        if let Some((axis, expected_legs)) = &contract.composite_axis {
-            let actual_legs =
-                self.resolver
-                    .infer_composite_legs(&contract.expr, *axis, &contract.name)?;
-            if actual_legs != *expected_legs {
-                return Err(Error::Contract(format!(
-                    "axis {} declares composite sum-axis type {:?} but expression yields {:?}; \
-                     each leg of a composite axis must be sharded with its own replication factor prior to Concat",
-                    axis.0, expected_legs, actual_legs
-                )));
-            }
-        }
         let Some(declared) = &contract.shape else {
             return Ok(());
         };
@@ -1231,7 +1204,6 @@ impl Builder<'_> {
                 (None, bytes)
             }
         };
-        let stage_bytes = repack_stage_bytes(repack)?;
         self.tile_map(
             TileMapKind::Repack,
             source,
@@ -1240,9 +1212,7 @@ impl Builder<'_> {
             vec![out],
             TransformSpec {
                 repack: Some(repack),
-                scratch_bytes: input_bytes
-                    .checked_add(stage_bytes)
-                    .or_overflow("Repack scratch bytes")?,
+                scratch_bytes: input_bytes,
                 ..TransformSpec::default()
             },
         );

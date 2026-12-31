@@ -1,8 +1,5 @@
 //! Whole miniature models served by the shell, end to end: two lanes prefill
-//! alone and then decode together, every logit row kept. The rows are
-//! written bit for bit to `$PIE_VK_LOGITS/<model>.bin` (`$PIE_WGPU_LOGITS`
-//! on wgpu) when that is set, so a build can be held against another one
-//! (the chunk pool against the per-row slabs it replaced) byte for byte.
+//! alone and then decode together, every logit row kept.
 
 use std::path::{Path, PathBuf};
 
@@ -622,36 +619,6 @@ pub fn serve_seats(shell: &mut Shell, trace: &Trace, steps: usize) -> Vec<Vec<f3
     rows
 }
 
-/// Writes `rows` to `$PIE_VK_LOGITS/<name>.bin` (`$PIE_WGPU_LOGITS`) when
-/// that is set.
-pub fn dump(name: &str, rows: &[Vec<f32>]) {
-    let Some(dir) = std::env::var_os(backend::LOGITS) else {
-        return;
-    };
-    let dir = PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).expect("the dump dir");
-    let bytes: Vec<u8> = rows
-        .iter()
-        .flat_map(|row| row.iter().flat_map(|v| v.to_bits().to_le_bytes()))
-        .collect();
-    std::fs::write(dir.join(format!("{name}.bin")), bytes).expect("the dump writes");
-}
-
-fn seats(model: &str, layers: Option<u32>) {
-    let fixture = fixture(model, layers);
-    let Some(mut shell) = load(&fixture, CONTEXT) else {
-        return;
-    };
-    let rows = serve_seats(&mut shell, &fixture.trace, 12);
-    assert!(rows.iter().all(|row| row.iter().all(|v| v.is_finite())));
-    dump(&format!("seats-{model}"), &rows);
-}
-
-#[test]
-fn a_dense_miniature_serves_two_lanes() {
-    seats(DENSE, None);
-}
-
 /// A quantized head of an odd count of columns, whose rows share words, lands
 /// what the head of one column more does in the columns both have: of one row
 /// and of two lanes', its rows laid from inside a word. 1031 columns leave
@@ -777,7 +744,6 @@ fn a_ring_of_several_kv_rows_answers_as_the_full_rows_do() {
                 .collect();
             rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
         }
-        dump(&format!("{tag}{}", if full { "-full" } else { "" }), &rows);
         answers.push(rows);
     }
     let [ringed, full] = &answers[..] else {
@@ -1137,15 +1103,13 @@ fn scattered_at(model: &str, chunk: Option<u64>) -> Vec<Vec<f32>> {
     seats
 }
 
-/// A record cut over several slots (a chunk smaller than it, as the
-/// backend's `CHUNK` variable forces): the same logits, bit for bit, as the
+/// A record cut over several slots (a chunk smaller than it, as a
+/// 64 KiB one is): the same logits, bit for bit, as the
 /// record in one slot, its pieces scattered and evacuated as above.
 #[test]
 fn a_record_in_pieces_serves_the_same_logits() {
     let whole = scattered("qwen35(layers=4,size=d0p8b)");
-    let chunk = std::env::var(backend::CHUNK)
-        .map_or(64 << 10, |bytes| bytes.parse().expect("the chunk is bytes"));
-    let pieces = scattered_at("qwen35(layers=4,size=d0p8b)", Some(chunk));
+    let pieces = scattered_at("qwen35(layers=4,size=d0p8b)", Some(64 << 10));
     same(
         "qwen35(layers=4,size=d0p8b): a record in pieces against one whole",
         &pieces,
@@ -1190,99 +1154,6 @@ pub fn near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
         );
     }
     eprintln!("{what}: worst {worst:.2e} of a row's largest logit");
-}
-
-/// The prompt a windowed check feeds: 184 rows, past a window of 64 twice.
-fn windowed_prompt() -> Vec<u32> {
-    (0..184).map(|at| (at * 37 + 11) % 256).collect()
-}
-
-/// [`load_with`] at a context of 1024 under a device `budget` where stated.
-fn load_budget(fixture: &Fixture, page: u32, budget: Option<u64>) -> Option<Shell> {
-    let device = engine::Allowance { budget };
-    load_with(
-        fixture,
-        page,
-        1024,
-        None,
-        engine::load::Residency {
-            device,
-            ..Default::default()
-        },
-    )
-}
-
-/// One seat-addressed lane prefilling `prompt` in fires of 64 rows and
-/// decoding `steps` on, each step fed `feed`'s token or else its own
-/// argmax: the logit row of each step, and the tokens it fed.
-fn windowed_rows(
-    fixture: &Fixture,
-    page: u32,
-    budget: Option<u64>,
-    prompt: &[u32],
-    steps: usize,
-    feed: Option<&[u32]>,
-) -> Option<(Vec<Vec<f32>>, Vec<u32>)> {
-    let mut shell = load_budget(fixture, page, budget)?;
-    let mut have = 0u32;
-    let (mut out, mut tokens) = (Vec::new(), Vec::new());
-    let mut fed = prompt.to_vec();
-    for _ in 0..=steps {
-        let mut last = Vec::new();
-        for piece in fed.chunks(64) {
-            last = shell
-                .fire_seated(&[seat(&fixture.trace, 0, have, piece)])
-                .expect("the fire lands");
-            have += piece.len() as u32;
-        }
-        let next = feed
-            .and_then(|feed| feed.get(tokens.len()).copied())
-            .unwrap_or_else(|| argmax(&last[0]));
-        tokens.push(next);
-        fed = vec![next];
-        out.extend(last);
-    }
-    tokens.pop();
-    Some((out, tokens))
-}
-
-/// The dense answer to [`windowed_rows`]: the prompt and the first `k`
-/// tokens in one fire, for each step `k`, its last row. One fire reads
-/// every key from its own rows through the window's mask, so no ring,
-/// buffer or fold stands between a row and the keys it reads.
-fn dense_rows(fixture: &Fixture, page: u32, prompt: &[u32], tokens: &[u32]) -> Vec<Vec<f32>> {
-    let mut shell = load_budget(fixture, page, None).expect("loaded before");
-    (0..=tokens.len())
-        .map(|k| {
-            let rows: Vec<u32> = prompt.iter().chain(&tokens[..k]).copied().collect();
-            let got = shell
-                .fire_seated(&[seat(&fixture.trace, 0, 0, &rows)])
-                .expect("the fire lands");
-            got.into_iter().last().expect("a readout row")
-        })
-        .collect()
-}
-
-/// A windowed layer as ring + buffer (CONTRACT-BC 19, 21) answers what
-/// one dense fire does: a prefill past its window (narrowed to 64 rows)
-/// in fires of 64 (each fire's own rows read from its fire slots and
-/// folded into the ring), and 16 decodes reading the ring. A model of a
-/// layer only: deeper, a miniature's logits move with how a prompt is cut
-/// into fires (bf16 rounding through its random weights, F77).
-#[test]
-fn a_windowed_layer_answers_what_one_dense_fire_does() {
-    const MODEL: &str = "gemma4(audio=false,layers=1,size=e4b,vision=false)";
-    let fixture = narrowed(MODEL, None, "64 if win != None else win", "-window64");
-    let prompt = windowed_prompt();
-    let Some((rows, tokens)) = windowed_rows(&fixture, PAGE, None, &prompt, 16, None) else {
-        return;
-    };
-    let want = dense_rows(&fixture, PAGE, &prompt, &tokens);
-    near(
-        &format!("{MODEL}: ring + buffer against one dense fire"),
-        &rows,
-        &want,
-    );
 }
 
 /// `model` (cut to `layers`) with its sliding layers' windows as `rule`

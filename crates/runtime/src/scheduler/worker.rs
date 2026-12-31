@@ -233,6 +233,8 @@ pub(crate) struct PendingRequest {
     /// it is posted, or as a refusal of its own holds it for room; never
     /// held beside `room_held`.
     pub(crate) behind_held: Option<crate::planner::FireBehindHeld>,
+    /// The engine refused it once for where its state lies.
+    pub(crate) placement_refused: bool,
     /// Since when it is refused for room, gone again whole or not: a batch
     /// refused so past [`crate::planner::HELD_WHILE`] goes again cut.
     pub(crate) held_since: Option<Instant>,
@@ -271,6 +273,7 @@ impl PendingRequest {
             lora_program,
             room_held: None,
             behind_held: None,
+            placement_refused: false,
             held_since: None,
             give_back: None,
         }
@@ -301,10 +304,6 @@ enum SchedulerItem {
         prepared: ::engine::Prepared,
         response: tokio::sync::oneshot::Sender<Result<::engine::ProgramId>>,
     },
-    FireFacts {
-        key: crate::store::shared::programs::FireKey,
-        response: tokio::sync::oneshot::Sender<Result<()>>,
-    },
     RegisterChannelsBind {
         pipeline_id: Option<ProcessId>,
         plans: Vec<ChannelRegistration>,
@@ -314,7 +313,7 @@ enum SchedulerItem {
         >,
     },
     CopyTracked {
-        plan: PoolCopy,
+        plan: PageClone,
         completion: ControlCompletion,
     },
     CloseInstance {
@@ -389,56 +388,10 @@ enum SchedulerItem {
     Stop,
 }
 
-/// The rows a frame may seal at: the fire cap, or, until the scheduler has
-/// granted the walk that cap (`granted`), the rung the engine still holds
-/// (`held`) where frames queued wider (`queued`) were cut under it. Frames
-/// cut before the cap came down go; the grant, and the rung's lower after
-/// it, wait for them.
-pub(super) fn seal_rows(cap: u32, held: u32, granted: Option<u32>, queued: usize) -> usize {
-    let cap = cap as usize;
-    if granted == Some(cap as u32) || queued <= cap {
-        return cap;
-    }
-    queued.min(held as usize).max(cap)
-}
-
-/// A change to how much of the pool has memory under it.
+/// What the lane that owns the engine is asked of the pool.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) enum PoolOp {
-    /// A shared pool backs segments `0..n` (`Pool::commit`).
-    CommitSegments(u32),
-    /// A shared pool gives back segments `n..` (`Pool::release`).
-    ReleaseSegments(u32),
-    /// The activation rung moves (`Pool::set_rung`), where the span is
-    /// backed on demand: a raise before any fire of the wider rung, a lower
-    /// as a notice after its retire fence.
-    Rung {
-        from: u32,
-        to: u32,
-    },
-    /// A shared pool whose span is backed on demand backs its top `n` span
-    /// segments (`Pool::commit_span`).
-    CommitSpan(u32),
-    /// A shared pool whose span is backed on demand keeps its top `n` span
-    /// segments and gives back the rest (`Pool::release_span`).
-    ReleaseSpan(u32),
-    /// A shared pool's chunks move, ahead of every fire queued after it
-    /// (`Pool::evacuate`).
-    Evacuate(::engine::chunk::Evacuation),
-    /// An instance's tables or a ring were unparked into these slots
-    /// (`Programs::rebind`), ahead of every fire queued after it.
-    Rebind(::engine::Rebind),
-    /// Every copy submitted so far has landed (`Tiers::settle`):
-    /// what an aborted move waits for before it gives back slots a copy may
-    /// still be writing.
-    SettleCopies,
     ReadMemory(tokio::sync::oneshot::Sender<bool>),
-    /// The engine's chunk table (`Pool::chunk_table`) checked against the
-    /// runtime's logical to physical map, by logical chunk: refused naming
-    /// the first chunk they place apart. What a refused evacuation is
-    /// checked by, the engine's word that nothing moved not taken on trust.
-    CheckTable(Vec<u32>),
     /// Flush queued logical VM mutations (`VmTracker::flush_pending_ops`),
     /// e.g. `UnpinPages { mode: Preserve }` queued by Worker PLEX active-pin
     /// debt preemption when no immediate `Fire` is pending.
@@ -446,58 +399,28 @@ pub(crate) enum PoolOp {
     /// Flush queued VM mutations and apply explicit `PinPages`/`PinRecords` ops
     /// for VM-native residency restore without polluting the pending queue on error.
     PinVm(Vec<::engine::wire::ShardMutation>),
+    /// The shards look at their memory budget
+    /// (`VmTracker::look_at_budget`), no fire doing so.
+    LookAtBudget,
 }
 
 impl PoolOp {
     /// Its name, as a stall dump says the call a lane is in.
     pub(crate) const fn name(&self) -> &'static str {
         match self {
-            Self::CommitSegments(_) => "commit segments",
-            Self::ReleaseSegments(_) => "release segments",
-            Self::Rung { .. } => "set rung",
-            Self::CommitSpan(_) => "commit span",
-            Self::ReleaseSpan(_) => "release span",
-            Self::Evacuate(_) => "evacuate",
-            Self::Rebind(_) => "rebind",
-            Self::SettleCopies => "settle copies (waits every copy landed)",
             Self::ReadMemory(_) => "read memory",
-            Self::CheckTable(_) => "check chunk table",
             Self::FlushVm => "flush vm ops",
             Self::PinVm(_) => "pin vm pages",
+            Self::LookAtBudget => "look at the memory budget",
         }
     }
 }
 
-/// A read or write of host kv slots' bytes, behind every copy queued before
-/// it.
+/// What the lane that owns the engine is asked an answer for, behind every
+/// fire queued before it.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) enum HostKvOp {
-    Write(Vec<u32>, Vec<u8>),
-    /// The engine's host-tier layout, as JSON; empty when it cannot say.
-    Layout,
-    /// A copy of device pages into host slots, then a read of those slots:
-    /// one item on the lane, with no completion to settle between.
-    CopyRead(::engine::KvCopy, Vec<u32>),
-    /// The bytes of host kv slots.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(dead_code, reason = "the browser has no host or disk tier")
-    )]
-    Read(Vec<u32>),
-    /// The bytes of host tier slots, shape by shape (`Tiers::read`).
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(dead_code, reason = "the browser has no host or disk tier")
-    )]
-    ReadTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>),
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(dead_code, reason = "the browser has no host or disk tier")
-    )]
-    WriteTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>, Vec<u8>),
-    /// The engine's tap groups (`Taps::groups`), as JSON.
-    TapGroups,
     /// A beam group's beam's page list (`Programs::beam_list`), little-endian
     /// u32s: behind every fire queued before it.
     BeamList(::engine::InstanceId, u32),
@@ -526,10 +449,7 @@ pub(crate) enum HostKvOp {
     /// The save or load `job` is asked for no more.
     EndSlots(u64),
     /// Each shard gives back its share of a snapshot.
-    DropSlots {
-        space: String,
-        snapshot: String,
-    },
+    DropSlots { space: String, snapshot: String },
     /// Direct `Shard -> Pool` KV export (returns JSON `(u64, Vec<ShardLayout>)`,
     /// zero raw KV bytes returned to Runtime).
     ExportKvToPool {
@@ -585,6 +505,7 @@ fn sched_channel() -> (SchedTx, SchedRx) {
 #[derive(Default)]
 struct LaneReplies {
     next_control_id: u64,
+    next_launch_id: u64,
     waits: FuturesUnordered<ReplyWait>,
 }
 
@@ -593,8 +514,14 @@ impl LaneReplies {
         self.waits.is_empty()
     }
 
-    fn post_launch(&mut self, reply: LaunchReplyRx) {
-        self.waits.push(ReplyWait::Launch(reply));
+    /// Waits for a launch's answer: the id it comes with, its batch's
+    /// ([`PendingLaunchBatch::id`]). Two that stand at once are read in any
+    /// order.
+    fn post_launch(&mut self, reply: LaunchReplyRx) -> u64 {
+        self.next_launch_id += 1;
+        let id = self.next_launch_id;
+        self.waits.push(ReplyWait::Launch { id, reply });
+        id
     }
 
     fn next_control_id(&mut self) -> u64 {
@@ -612,12 +539,12 @@ impl LaneReplies {
 }
 
 enum ReplyWait {
-    Launch(LaunchReplyRx),
+    Launch { id: u64, reply: LaunchReplyRx },
     Control { id: u64, reply: ControlReplyRx },
 }
 
 enum LaneReply {
-    Launch(LaunchResult),
+    Launch { id: u64, result: LaunchResult },
     Control { id: u64, commit: LaneCommit },
 }
 
@@ -629,13 +556,18 @@ impl std::future::Future for ReplyWait {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<LaneReply> {
         match self.get_mut() {
-            ReplyWait::Launch(reply) => std::pin::Pin::new(reply).poll(cx).map(|answer| {
-                LaneReply::Launch(answer.unwrap_or_else(|_| {
-                    Err("the engine lane dropped this launch unanswered"
-                        .to_string()
-                        .into())
-                }))
-            }),
+            ReplyWait::Launch { id, reply } => {
+                std::pin::Pin::new(reply)
+                    .poll(cx)
+                    .map(|answer| LaneReply::Launch {
+                        id: *id,
+                        result: answer.unwrap_or_else(|_| {
+                            Err("the engine lane dropped this launch unanswered"
+                                .to_string()
+                                .into())
+                        }),
+                    })
+            }
             ReplyWait::Control { id, reply } => {
                 std::pin::Pin::new(reply)
                     .poll(cx)
@@ -652,61 +584,27 @@ impl std::future::Future for ReplyWait {
     }
 }
 
+/// Pages cloned on the device for a write of a set that shares them.
 #[derive(Clone)]
-#[allow(dead_code)]
-pub(crate) enum PoolCopy {
-    Kv(::engine::KvCopy),
-    /// Slots of one shape between the device and a tier below it
-    /// (CONTRACT-BC 22).
-    Slots(::engine::chunk::SlotCopy),
-    /// Logical CoW page clone routed through `VmMemory::clone_pages`.
-    ClonePages {
-        kind: ::engine::wire::PageKind,
-        pairs: Vec<(u32, u32)>,
-    },
+pub(crate) struct PageClone {
+    pub(crate) kind: ::engine::wire::PageKind,
+    /// `(source, destination)` logical ids.
+    pub(crate) pairs: Vec<(u32, u32)>,
 }
 
-impl PoolCopy {
-    /// What the copy moves, between which tiers: what a stall dump names
-    /// an unsettled copy by.
+impl PageClone {
+    /// What a stall dump names an unsettled clone by.
     pub(super) fn describe(&self) -> String {
-        match self {
-            Self::Kv(copy) => format!(
-                "kv {:?}->{:?} {} pages",
-                copy.src,
-                copy.dst,
-                copy.src_page_ids.len().max(copy.moves.len())
-            ),
-            Self::Slots(copy) => format!(
-                "shape {} {:?}->{:?} {} slots {} runs",
-                copy.shape.0,
-                copy.src,
-                copy.dst,
-                copy.slots.len(),
-                copy.runs.len()
-            ),
-            Self::ClonePages { kind, pairs } => {
-                format!("clone {:?} {} pages", kind, pairs.len())
-            }
-        }
+        format!("clone {:?} {} pages", self.kind, self.pairs.len())
     }
 
-    /// The records the copy reads or writes.
+    /// The records the clone reads or writes.
     pub(super) fn records(&self) -> std::collections::HashSet<u32> {
-        match self {
-            Self::ClonePages {
-                kind: ::engine::wire::PageKind::Record,
-                pairs,
-            } => pairs.iter().flat_map(|&(src, dst)| [src, dst]).collect(),
+        match self.kind {
+            ::engine::wire::PageKind::Record => {
+                (self.pairs.iter().flat_map(|&(src, dst)| [src, dst])).collect()
+            }
             _ => std::collections::HashSet::new(),
-        }
-    }
-
-    pub(super) fn label(&self) -> &'static str {
-        match self {
-            Self::Kv(_) => "KV copy",
-            Self::Slots(_) => "slot copy",
-            Self::ClonePages { .. } => "logical page clone",
         }
     }
 }
@@ -719,6 +617,10 @@ pub(super) struct BindRespond {
     >,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a launch, the large one, is most of what is queued"
+)]
 pub(super) enum QueuedItem {
     Launch(QueuedLaunch),
     /// A program's registration, first step: the engine checks it and
@@ -735,12 +637,6 @@ pub(super) enum QueuedItem {
         prepared: ::engine::Prepared,
         response: tokio::sync::oneshot::Sender<Result<::engine::ProgramId>>,
     },
-    /// Asks the engine what fires of a program bound at given extents take
-    /// beside the model's activation, for the pool's rung arithmetic.
-    FireFacts {
-        key: crate::store::shared::programs::FireKey,
-        response: tokio::sync::oneshot::Sender<Result<()>>,
-    },
     RegisterChannelsBind {
         pipeline_id: Option<ProcessId>,
         plans: Vec<ChannelRegistration>,
@@ -750,7 +646,7 @@ pub(super) enum QueuedItem {
         >,
     },
     CopyTracked {
-        plan: PoolCopy,
+        plan: PageClone,
         completion: ControlCompletion,
     },
     HostKv {
@@ -768,90 +664,6 @@ pub(super) enum QueuedItem {
     CloseChannels {
         ids: Vec<::engine::ChannelId>,
     },
-}
-
-/// The rows the scheduler's queued and in-flight launches ask a fire to
-/// carry, held as a rung want: the most they asked since the scheduler
-/// last slept with nothing to do, so a batch that breathes between its
-/// steps does not move the rung back and forth each step.
-#[derive(Default)]
-struct BatchWant(Option<(usize, crate::store::shared::RungWant)>);
-
-impl BatchWant {
-    fn ask(&mut self, engine: usize, rows: usize) {
-        if rows == 0 || self.0.as_ref().is_some_and(|(held, _)| *held >= rows) {
-            return;
-        }
-        let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
-        let want = crate::store::shared::want_rows(engine, rows32);
-        self.0 = Some((rows, want));
-        // As a pass's ask does: the rung is raised at once where nothing
-        // moves, and a cap the walker lowered behind a rung still up is
-        // lifted back, so the batch is not cut while the walk catches up.
-        if let Some(shared) = crate::store::registry::try_get(0, engine).and_then(|s| s.shared) {
-            crate::store::shared::raise_now(&shared, engine, rows32);
-        }
-    }
-
-    /// Asks the rows one fire of `fires` (the queued and in-flight
-    /// launches) takes, no more than a step carries.
-    fn ask_for<'a>(
-        &mut self,
-        engine: usize,
-        count: &mut RowCount,
-        fires: impl IntoIterator<Item = &'a crate::engine::FireRequest>,
-        max_forward_tokens: usize,
-    ) {
-        self.ask(engine, count.count(fires).min(max_forward_tokens));
-    }
-
-    fn release(&mut self) {
-        self.0 = None;
-    }
-}
-
-/// The rows one fire of a set of launches takes: each lane's rows (a
-/// prompt's tokens, a verify's drafted rows, one a decode), summed over the
-/// lanes. A lane rides its seat in every launch it is queued or in flight
-/// in, and a fire carries one of them, so a lane counts the widest of its
-/// pipelined launches once; a seatless lane counts in the launch whose
-/// seatless lanes take the most rows. The rows a launch carries past its
-/// own ([`crate::engine::FireRequest::rung_rows`]) count as the widest such
-/// launch's.
-#[derive(Default)]
-struct RowCount {
-    seats: Vec<u32>,
-}
-
-impl RowCount {
-    fn count<'a>(
-        &mut self,
-        fires: impl IntoIterator<Item = &'a crate::engine::FireRequest>,
-    ) -> usize {
-        self.seats.fill(0);
-        let mut seatless = 0usize;
-        let mut carried = 0usize;
-        for fire in fires {
-            let mut here = 0usize;
-            for lane in &fire.lanes {
-                let rows = lane.tokens.len().max(1);
-                if lane.kv_less {
-                    here += rows;
-                    continue;
-                }
-                let seat = lane.slot as usize;
-                if seat >= self.seats.len() {
-                    self.seats.resize(seat + 1, 0);
-                }
-                let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
-                self.seats[seat] = self.seats[seat].max(rows32);
-            }
-            seatless = seatless.max(here);
-            carried = carried.max(fire.rung_rows().saturating_sub(fire.tokens()));
-        }
-        let seated: usize = self.seats.iter().map(|&rows| rows as usize).sum();
-        seated + seatless + carried
-    }
 }
 
 pub(super) struct QueuedLaunch {
@@ -891,6 +703,8 @@ enum LaunchState {
 }
 
 struct PendingLaunchBatch {
+    /// What its answer comes with ([`LaneReplies::post_launch`]).
+    id: u64,
     state: LaunchState,
     #[allow(
         clippy::vec_box,
@@ -905,7 +719,6 @@ struct PendingLaunchBatch {
     total_tokens: usize,
     /// What the batch takes of its rung: its tokens, or the recurrent rows
     /// its requests carry where they are more.
-    rung_rows: usize,
     /// Where the engine refused it for where state lies
     /// (`engine::Error::Placement`), the logical chunks it named.
     placement: Vec<u32>,
@@ -921,22 +734,18 @@ struct PendingLaunchBatch {
     step_lanes: Vec<(ProcessId, StepKind)>,
 }
 
-/// Fires of a batch the engine refused for where state lies, held until
-/// the pool has moved that state down ([`crate::store::shared::evacuate_refused`]),
-/// then fired again; none fails for it.
+/// Fires of a batch the engine refused for where state lies or for room,
+/// held to be fired again.
 struct HeldForPlacement {
-    chunks: Vec<u32>,
     #[allow(
         clippy::vec_box,
         reason = "as `PendingLaunchBatch::requests`: the box keeps each move of a 1408-byte request 8 bytes"
     )]
     requests: Vec<Box<PendingRequest>>,
-    /// Fired again one by one: refused again after the move landed, so
+    /// Fired again one by one: refused for where state lies a second time, so
     /// only the fires the engine still refuses alone fail; or one fire
     /// refused the pool's room alone, which goes alone until it lands.
     solo: bool,
-    /// The planner was asked for the free chunks its move lacks.
-    funding: bool,
     /// What its fires' pipelines queued behind them, in order: each reads
     /// what they write, so it goes behind them ([`BatchScheduler::hold_behind`]).
     later: Vec<QueuedItem>,
@@ -1287,9 +1096,6 @@ struct SchedulerControl {
     program_finished: parking_lot::Mutex<Option<crate::rt::Instant>>,
     accepting: AtomicBool,
     stats: Arc<SchedulerStats>,
-    /// The device a test's lane stands in for ([`test_lane::TestLane`]).
-    #[cfg(test)]
-    device_domain: ::engine::MemoryDomain,
     /// The backend a registration's host codegen emits for, off the
     /// engine's thread (`EngineSpec::codegen_backend`).
     codegen_backend: Option<String>,
@@ -1397,8 +1203,6 @@ impl BatchScheduler {
                 program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::clone(&stats),
-                #[cfg(test)]
-                device_domain: crate::scheduler::device_domain(engine_idx),
                 codegen_backend: crate::engine::get_spec(engine_idx)
                     .ok()
                     .and_then(|spec| spec.codegen_backend),
@@ -1464,9 +1268,6 @@ impl BatchScheduler {
         let mut terminated_processes: HashSet<ProcessId> = HashSet::new();
         let mut in_flight_launches = VecDeque::new();
         let mut held_for_placement: Vec<HeldForPlacement> = Vec::new();
-        let mut refused_once: HashSet<u32> = HashSet::new();
-        let mut batch_want = BatchWant::default();
-        let mut row_count = RowCount::default();
         let mut in_flight_control = InFlightControls::default();
         let mut stopping = false;
         let mut frame_policy = CohortScheduler::with_stats(
@@ -1484,12 +1285,6 @@ impl BatchScheduler {
             .preload_free_slots(crate::inferlet::process::execution_slot_capacity().unwrap_or(0));
         let mut stall_since: Option<crate::rt::Instant> = None;
         let mut quiet = quiet::Quiet::default();
-        // The cap the scheduler last told the walk it holds nothing wider
-        // than ([`crate::store::shared::grant_rung`]), and what was said of
-        // frames held under the cap.
-        let mut granted_cap: Option<u32> = None;
-        let mut held_cap_said: Option<u32> = None;
-        let mut owed_said = 0usize;
 
         loop {
             let mut progress = false;
@@ -1501,7 +1296,6 @@ impl BatchScheduler {
                     &mut in_flight_control,
                     &mut frame_policy,
                     &nudge_tx,
-                    engine_id,
                 );
                 progress = true;
             }
@@ -1526,7 +1320,6 @@ impl BatchScheduler {
                 &stats,
                 &mut frame_policy,
                 &mut held_for_placement,
-                &mut refused_once,
                 engine_id,
             );
             progress |= Self::reject_ended_held(&mut held_for_placement, &terminated_processes);
@@ -1538,77 +1331,6 @@ impl BatchScheduler {
                 in_flight_launches.front().map(|batch| batch.started),
             );
             progress |= Self::retire_ready_control(&mut in_flight_control);
-            // A step's tokens stay within the pool's activation rung (SPEC
-            // decision 6): smaller while the system is critical.
-            // What is queued and in flight asks the rung of the rows one
-            // fire of it takes (REDESIGN 2.5): a decode batch's lane count,
-            // a prompt wave's tokens summed over its lanes, so a frame is
-            // never cut to a narrower rung for want of asking. A pass asks
-            // for its own rows besides ([`crate::store::shared::want_rows`]).
-            let queued = pending.items.iter().filter_map(|item| match item {
-                QueuedItem::Launch(launch) => Some(&launch.request.request),
-                _ => None,
-            });
-            let flying = in_flight_launches
-                .iter()
-                .flat_map(|batch: &PendingLaunchBatch| batch.requests.iter())
-                .map(|request| &request.request);
-            batch_want.ask_for(
-                engine_id,
-                &mut row_count,
-                queued.chain(flying),
-                limits.max_forward_tokens,
-            );
-            let cap = crate::store::shared::fire_cap(engine_id);
-            // A grant is of one cap: moved since, it is granted again.
-            if granted_cap.is_some_and(|granted| granted != cap) {
-                granted_cap = None;
-            }
-            let mut stepped = limits;
-            // Frames queued before the cap came down were cut at the rung the
-            // engine still holds: they seal under it, and the rung comes down
-            // once they have gone (the grant below waits on them). Capped
-            // there, a complete frame would sit unsealed on a raise the
-            // pressure that lowered the cap cannot fund. Past the grant (none
-            // wider queued then), nothing wider seals: the rung may be coming
-            // down.
-            let seal = seal_rows(
-                cap,
-                crate::store::shared::engine_rows(engine_id),
-                granted_cap,
-                frame_policy.queued_widest(),
-            );
-            if seal > cap as usize && held_cap_said != Some(cap) {
-                held_cap_said = Some(cap);
-                tracing::info!(
-                    engine_id,
-                    cap,
-                    queued = frame_policy.queued_widest(),
-                    "the activation rung's cap came down under frames already cut wider: they \
-                     seal under the rung the engine holds, and the rung comes down once they \
-                     have gone"
-                );
-            }
-            stepped.max_forward_tokens = stepped.max_forward_tokens.min(seal).max(1);
-            // No frame past the cap is sealed from here, and no unframed
-            // launch past it posted (`post_frame` holds it): once none in
-            // flight is either, nor a frame sealed before still to go, the
-            // pool may lower its rung.
-            frame_policy.cap_fires(stepped.max_forward_tokens);
-            // Nor while a complete frame cut wider than the cap waits
-            // unsealed (capped): lowered under it, the frame goes only once
-            // raised again, a raise its owner's eviction cannot fund while
-            // that eviction waits on the frame. Kept, the walk lifts the cap
-            // to the frame with no raise at all.
-            if in_flight_launches
-                .iter()
-                .all(|batch| batch.rung_rows <= cap as usize)
-                && frame_policy.sealed_widest() <= cap as usize
-                && frame_policy.queued_widest() <= cap as usize
-            {
-                crate::store::shared::grant_rung(engine_id, cap);
-                granted_cap = Some(cap);
-            }
             let (dispatched, wait_hint) = Self::dispatch_ready_items(
                 &lane,
                 &mut replies,
@@ -1617,48 +1339,13 @@ impl BatchScheduler {
                 &mut in_flight_launches,
                 &mut in_flight_control,
                 page_size,
-                stepped,
+                limits,
                 &stats,
                 &mut frame_policy,
                 &mut scan_cache,
                 &mut slot_buffer,
                 stopping,
             );
-            // A raise to held frames refused by name (it never fits beside
-            // its owner's own state): the frames held for it leave, their
-            // fires failed by that name, never held for good.
-            if let Some((owner, why)) = crate::store::shared::take_refused_owed(engine_id) {
-                let fires = frame_policy.refuse_held(owner);
-                Self::reject_fires_queued(&mut pending, &fires, &why);
-                progress |= !fires.is_empty();
-            }
-            // Frames held out under the cap are owed a raise: the cap's
-            // owner is told, its walk raising the rung to them (a hold with
-            // nothing in flight waited on a raise nothing asked for).
-            let (owed, owed_by) = frame_policy.cut_owed_by();
-            // A frame queued wider after the lower was granted waits on a
-            // raise to it: said once a width, never silent.
-            if owed > 0 && owed_said != owed {
-                tracing::info!(
-                    engine_id,
-                    owed,
-                    cap,
-                    owner = ?owed_by,
-                    "a frame cut wider than the activation rung's cap waits unsealed for a raise \
-                     to it, asked of the cap's owner"
-                );
-            }
-            owed_said = owed;
-            crate::store::shared::owe_cut_rows(
-                engine_id,
-                u32::try_from(owed).unwrap_or(u32::MAX),
-                owed_by,
-            );
-            // The cap this turn sealed under is read again after the hold
-            // is told: a cap the walk moved meanwhile (raised back before
-            // the report it would have nudged on) is the next turn's at
-            // once, never a cached value the scheduler parks on.
-            progress |= crate::store::shared::cap_moved(engine_id, cap);
             progress |= dispatched;
             if stopping
                 && pending.is_empty()
@@ -1692,7 +1379,6 @@ impl BatchScheduler {
             {
                 // Nothing queued or in flight: the batch's ask goes while
                 // the scheduler sleeps.
-                batch_want.release();
                 lane.parks().parking();
                 (stall_since, quiet) = (None, quiet::Quiet::default());
                 match rx.recv().await {
@@ -1779,7 +1465,6 @@ impl BatchScheduler {
                         &mut in_flight_control,
                         &mut frame_policy,
                         &nudge_tx,
-                        engine_id,
                     );
                 }
                 tracing::debug!(
@@ -1901,7 +1586,6 @@ impl BatchScheduler {
                 | QueuedItem::Pool { .. }
                 | QueuedItem::PrepareProgram { .. }
                 | QueuedItem::FinishProgram { .. }
-                | QueuedItem::FireFacts { .. }
         )
     }
 
@@ -1998,7 +1682,7 @@ impl TrackedInstance {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// A test's own lane for an engine: the copies its planner and stores
 /// submit (`copy_tier_tracked`) are handed to the test, which lands each

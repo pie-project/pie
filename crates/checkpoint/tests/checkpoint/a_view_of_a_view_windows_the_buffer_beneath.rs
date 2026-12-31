@@ -52,7 +52,6 @@ fn a_view_of_a_view_windows_the_buffer_beneath() {
                 f32_raw(),
             ),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");

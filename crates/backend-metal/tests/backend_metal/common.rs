@@ -1,8 +1,6 @@
 //! Helpers several tests share: bf16 conversion, deterministic data and the
 //! byte views kernels read.
 
-#![allow(dead_code)]
-
 /// `v` truncated to bf16, as its little-endian bytes.
 pub(crate) fn bf16(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
@@ -103,42 +101,4 @@ pub(crate) fn f32_to_bf16_bits(x: f32) -> u16 {
     let bits = x.to_bits();
     let rounding_bias = 0x7fff + ((bits >> 16) & 1);
     ((bits.wrapping_add(rounding_bias)) >> 16) as u16
-}
-
-pub(crate) fn bf16_bits_to_f32(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
-
-/// Decode an IEEE binary16 bit pattern to f32 (exact — every f16 is an f32).
-pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = if (bits >> 15) & 1 == 1 { -1.0f32 } else { 1.0 };
-    let exp = (bits >> 10) & 0x1f;
-    let mant = bits & 0x3ff;
-    if exp == 0 {
-        sign * f32::from(mant) * 2f32.powi(-24)
-    } else if exp == 0x1f {
-        if mant == 0 {
-            sign * f32::INFINITY
-        } else {
-            f32::NAN
-        }
-    } else {
-        sign * (1.0 + f32::from(mant) / 1024.0) * 2f32.powi(i32::from(exp) - 15)
-    }
-}
-
-/// One shell at a time for tests whose loads each take much of the device's
-/// working set: held for as long as the test's shells live. Tests run on
-/// parallel threads of one process, and a load beside others that hold the
-/// working set is refused for state-pool room it would have alone. A test
-/// that panicked under it leaves it usable.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the lock guards no state, so a holder that panicked left none half-written"
-)]
-pub(crate) fn one_heavy_load() -> std::sync::MutexGuard<'static, ()> {
-    static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    HEAVY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

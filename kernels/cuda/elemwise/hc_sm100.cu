@@ -827,19 +827,6 @@ __device__ __forceinline__ void hc_fold_pre_tc5_body(
 }
 
 template <int H, bool EMIT>
-__global__ void __launch_bounds__(kMegaThreads, 1) hc_fold_pre_tc5(
-    const __grid_constant__ tc5::TmaMap map_fn,
-    const __grid_constant__ tc5::TmaMap map_x,
-    const __grid_constant__ tc5::TmaMap map_res,
-    const __grid_constant__ tc5::TmaMap map_out,
-    const __grid_constant__ tc5::TmaMap map_post,
-    const __grid_constant__ tc5::TmaMap map_comb,
-    const __grid_constant__ HcMegaParams p)
-{
-    hc_fold_pre_tc5_body<H, EMIT>(map_fn, map_x, map_res, map_out, map_post, map_comb, p);
-}
-
-template <int H, bool EMIT>
 __global__ void __launch_bounds__(kMegaThreads, 1) pie_hc_fold_pre_tc5(
     const __grid_constant__ tc5::TmaMap map_fn,
     const __grid_constant__ tc5::TmaMap map_x,

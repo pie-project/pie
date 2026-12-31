@@ -416,9 +416,7 @@ impl Shell {
                     .map_err(|error| Fault::from(crate::error::kernel(error)))?;
             }
         }
-        let armed = self.arm_lattice(false);
-        self.pools.forget_weight_uses(self.device.stream())?;
-        armed
+        self.arm_lattice(false)
     }
 
     /// Arms the lattice, an expert-parallel rank with its collectives
@@ -1279,7 +1277,17 @@ impl Shell {
         };
         self.select_within_headroom(&mut st);
         self.agree_targets(&st)?;
+        let (began, steps, mut said) = (std::time::Instant::now(), st.targets.len(), false);
         while let Some((bucket, target, treatment)) = st.targets.pop_front() {
+            if !said && began.elapsed().as_secs() >= 5 {
+                said = true;
+                tracing::info!(
+                    target: engine::starting::TARGET,
+                    "recording the model's steps on the device, as every start does: {} of {steps} \
+                     after 5 s",
+                    steps - st.targets.len() - 1
+                );
+            }
             // A decode body of a one-row lane a row is what times a product
             // at its rows (`timing::timing_target`): the banks its capture
             // picks are the ones it can time.

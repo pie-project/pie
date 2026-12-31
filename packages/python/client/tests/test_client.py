@@ -64,6 +64,32 @@ class PythonClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.pending_requests, {})
         self.assertEqual(len(client.ws.sent), 1)
 
+    async def test_a_served_response_is_answered_whole_and_a_refusal_raises(self):
+        client = PieClient("ws://example.invalid")
+        answers = [
+            {"type": "serve_head", "status": 200, "headers": [["x-a", "b"]]},
+            {"type": "serve_chunk", "data": b"he"},
+            {"type": "serve_chunk", "data": b"llo"},
+            {"type": "serve_end"},
+        ]
+        sent = []
+
+        class Driver:
+            async def send(self, encoded):
+                sent.append(msgpack.unpackb(encoded, raw=False))
+                for answer in answers:
+                    answer = answer | {"corr_id": sent[-1]["corr_id"]}
+                    await client._process_server_message(answer)
+
+        client.ws = Driver()
+        served = await client.serve("/v1/x?a=1", {"b": 2})
+        self.assertEqual((served.status, served.headers, served.body), (200, [("x-a", "b")], b"hello"))
+        self.assertEqual((sent[0]["path"], sent[0]["query"]), ("/v1/x", "a=1"))
+        self.assertEqual(sent[0]["body"], {"inline": b'{"b": 2}'})
+        answers[:] = [{"type": "response", "ok": False, "result": "no route"}]
+        with self.assertRaisesRegex(Exception, "no route"):
+            await client.serve("/v1/x")
+
     async def test_install_sends_the_file_name_and_hash_and_returns_the_build(self):
         pinned = "demo@" + blake3.blake3(b"source").hexdigest()
         client = PieClient("ws://example.invalid")

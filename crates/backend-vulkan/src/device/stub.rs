@@ -129,11 +129,6 @@ impl Context {
     }
 
     #[must_use]
-    pub fn pipeline_cache_path(&self) -> Option<&std::path::Path> {
-        match self.never {}
-    }
-
-    #[must_use]
     pub fn enabled(&self) -> Enabled {
         match self.never {}
     }
@@ -540,11 +535,6 @@ impl Buffer {
         _owner: backend_gpu::Owner,
     ) -> Result<Buffer> {
         Err(Fault::Deviceless)
-    }
-
-    #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        match self.never {}
     }
 
     #[must_use]

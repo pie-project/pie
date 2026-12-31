@@ -5,7 +5,7 @@ use crate::error::Error;
 #[cfg(feature = "import")]
 use crate::file::diffusers;
 use crate::file::zt;
-use crate::file::{Attributes, Metadata, TokenizerTables};
+use crate::file::{Attributes, Metadata};
 
 pub fn discover_safetensors_files(snapshot_dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let single = snapshot_dir.join("model.safetensors");
@@ -455,48 +455,6 @@ pub fn parse_attributes(snapshot_dir: &Path) -> Result<Attributes, Error> {
         Discovered::One(path) => zt::parse_attributes(&path),
         Discovered::Set(paths) => zt::parse_attributes_files(&paths),
     }
-}
-
-pub fn parse_tokenizer(snapshot_dir: &Path) -> Result<TokenizerTables, Error> {
-    #[cfg(feature = "import")]
-    if diffusers::is_pipeline(snapshot_dir) {
-        return Ok(TokenizerTables::default());
-    }
-    let path = match discover(snapshot_dir)? {
-        Discovered::One(path) => path,
-        Discovered::Set(mut paths) => {
-            paths.sort();
-            paths.remove(0)
-        }
-    };
-    zt::parse_tokenizer_tables(&path)
-}
-
-pub fn verify_declared_files(
-    plan: &crate::plan::LoadPlan,
-    snapshot_dir: &Path,
-) -> Result<(), Error> {
-    for file in &plan.files {
-        let path = snapshot_dir.join(&file.path);
-        let found = match ztensor::memfs::len(&path) {
-            Some(mounted) => Ok(mounted),
-            None => std::fs::metadata(&path).map(|meta| meta.len()),
-        };
-        match found {
-            Ok(len) if len == file.size_bytes => {}
-            Ok(len) => {
-                return Err(Error::Checkpoint(format!(
-                    "{} is {len} bytes on disk, the plan declares {}",
-                    path.display(),
-                    file.size_bytes
-                )));
-            }
-            Err(err) => {
-                return Err(Error::Checkpoint(format!("{}: {err}", path.display())));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

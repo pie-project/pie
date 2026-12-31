@@ -70,18 +70,13 @@ pub fn routing_table(cluster: &Cluster) -> RoutingTable {
         })
         .collect();
     workers.sort_unstable_by_key(|r| r.id.0);
-    RoutingTable {
-        epoch: 0,
-        workers,
-        author: cluster.author(),
-    }
+    RoutingTable { epoch: 0, workers }
 }
 
 pub fn empty_routing() -> RoutingTable {
     RoutingTable {
         epoch: 0,
         workers: Vec::new(),
-        author: None,
     }
 }
 

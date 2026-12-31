@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A routed block FP8 bank (e4m3 codes, an f32 factor a tile of 128 rows by
 //! 128 codes) answers each route's dot with its expert's decoded rows: a
 //! route at a time, and sorted at each row tile its batched kernels take. A
@@ -42,10 +40,10 @@ fn a_block_fp8_row_ends_part_way_through_a_tile() {
 /// and tokens; a tile of one is the per-route select.
 #[allow(non_snake_case)]
 fn answers(K: u32, N: u32, cases: [(u32, u32, u32); 4]) {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     for (tile, experts, tokens) in cases {

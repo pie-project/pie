@@ -2665,7 +2665,7 @@ __device__ __forceinline__ void apply_sinks(const Params& params, float (*o_frag
                                             const uint32_t kv_head_idx,
                                             const uint_fastdiv group_size,
                                             const uint32_t lane_idx) {
-  // PIE: a row's output times sigmoid(lse - sink), `sink_rescale`'s scale.
+  // PIE: a row's output times sigmoid(lse - sink).
 #pragma unroll
   for (uint32_t mma_q = 0; mma_q < KTraits::NUM_MMA_Q; ++mma_q) {
 #pragma unroll

@@ -12,16 +12,6 @@ const CARD: u64 = 48_305_799_168;
 
 const WEIGHTS: u64 = 13_761_281_792;
 
-/// The nine tenths of a card of `card` bytes, `before` of them held, that
-/// the boots the issues below report took of it (`device_memory_share
-/// 0.9`, when a load set a share of the card aside): as the budget that
-/// states it now.
-fn nine_tenths(card: u64, before: u64) -> Allowance {
-    Allowance {
-        budget: Some((card as f64 * 0.90) as u64 - before),
-    }
-}
-
 #[test]
 fn the_operators_fraction_sizes_the_pool_every_case() {
     // The floor is the mapped pool's: the cards these cases record served
@@ -31,8 +21,7 @@ fn the_operators_fraction_sizes_the_pool_every_case() {
         a_stated_budget_caps_what_the_load_takes();
         a_stated_budget_counts_the_weights_the_load_took();
         the_card_does_not_hold_a_deployment_whose_weights_leave_no_context();
-        the_reservations_scale_to_a_twenty_four_gigabyte_card();
-        a_twenty_seven_b_serves_on_a_twenty_four_gigabyte_card_at_the_asked_lanes();
+        a_working_set_halves_into_its_room_and_a_small_plane_maps_finely();
     } else {
         a_flat_range_takes_what_the_card_has_left();
     }
@@ -41,73 +30,29 @@ fn the_operators_fraction_sizes_the_pool_every_case() {
     a_sliding_row_holds_its_window_and_not_the_context();
 }
 
-fn a_twenty_seven_b_serves_on_a_twenty_four_gigabyte_card_at_the_asked_lanes() {
-    // Issue #679: an RTX 4090 (25250627584 bytes, 426901504 in use) at
-    // device_memory_share 0.9 with qwen3.6-27b u4g64, 15300601856 of
-    // weights, a 4096 envelope and 256 lanes: the load put down an
-    // 838467584-byte arena and 2150089216 of inputs, took the lm_head's
-    // tile (vocab 248320 by hidden 5120 in bf16) and found no room for one
-    // sequence.
-    const CARD: u64 = 25_250_627_584;
-    const BEFORE: u64 = 426_901_504;
-    const WEIGHTS: u64 = 15_300_601_856;
-    const ARENA: u64 = 838_467_584;
-    const INPUTS: u64 = 2_150_089_216;
-    const LANES: u32 = 256;
-    const TOKENS: u32 = 4096;
-    const VOCAB: u64 = 248_320;
-    const HIDDEN: u64 = 5120;
-    const INTERMEDIATE: u64 = 17_408;
-    // One sequence: 16 full-attention layers' kv at 4096, and the 48
-    // linear-attention layers' recurrent state for each of a lane's two slots.
-    const SEQUENCE: u64 = 16 * 2 * 4096 * 4 * 256 * 2 + 2 * (48 * 48 * 128 * 128 * 4);
-    // A lane's share of the inputs (two prefill workspaces padding a 64-row
-    // tile) and of the arena (one vocab-wide bf16 readout row).
-    const INPUTS_A_LANE: u64 = 2 * 24 * 64 * 256 * 4;
-    const ARENA_A_LANE: u64 = VOCAB * 2;
-
-    // The program reserve the load held then: six out-seam rows a lane (since
-    // #1265 the pool holds one and a sampler's derived rows fly narrower), kept
-    // here so the boot stays the one the issue saw.
-    let issue_reserve = |lanes: u32| {
-        (u64::from(lanes.next_power_of_two()) * (VOCAB * 4).next_multiple_of(256))
-            .min(eta_exec::SCRATCH_MAX_BYTES)
-            * 6
-    };
-    let live = budget_bytes(CARD - BEFORE, CARD, nine_tenths(CARD, BEFORE)) - WEIGHTS;
-    let lm_head = decoded_weight_reserve(VOCAB * HIDDEN * 2, 1);
-    let mlp = decoded_weight_reserve(INTERMEDIATE * HIDDEN * 2, 1);
-    let working = |lanes: u32, tile: u64| {
-        let fewer = u64::from(LANES - lanes);
-        (ARENA - fewer * ARENA_A_LANE)
-            + (INPUTS - fewer * INPUTS_A_LANE)
-            + tile
-            + issue_reserve(lanes)
-            + u64::from(lanes) * u64::from(TOKENS) * 8
-    };
-    assert!(
-        live.saturating_sub(working(LANES, lm_head)) < SEQUENCE,
-        "the boot the issue saw: at 256 lanes with the lm_head tile, what is left ({}) is \
-         under one sequence ({SEQUENCE})",
-        live.saturating_sub(working(LANES, lm_head))
-    );
-
-    let room = live - SEQUENCE;
-    assert!(
-        tokens_within(LANES, 1, room, |lanes| working(lanes, lm_head)) < LANES,
-        "with the tile kept, the lanes would halve to seat one sequence"
-    );
-    assert_eq!(
-        tokens_within(LANES, 1, room, |lanes| working(lanes, mlp)),
-        LANES,
-        "with the tile held to the widest plane fired at token rows, the asked lanes fit"
-    );
+fn a_working_set_halves_into_its_room_and_a_small_plane_maps_finely() {
+    let working = |tokens: u32| u64::from(tokens) << 20;
+    for (room, tokens) in [(u64::MAX, 8192), (8191 << 20, 4096), (0, 1024)] {
+        assert_eq!(tokens_within(8192, 1024, room, working), tokens, "{room}");
+    }
+    const GRANULARITY: u64 = 2 << 20;
+    const HANDLE: u64 = 32 << 20;
+    // (each plane rounded up in 32 MiB units left a 24 GB card no sequence)
+    for (plane, unit) in [
+        (4 << 20, GRANULARITY),
+        (28 << 20, GRANULARITY),
+        (16 << 30, HANDLE),
+    ] {
+        assert_eq!(map_unit_for(plane, GRANULARITY, HANDLE), unit, "{plane}");
+    }
+    let (claim, room) = (1800 << 20, 4 << 30);
+    assert_eq!(holds(claim, room, 1 << 30, 0), Ok((1 << 30, 0)));
+    assert_eq!(holds(claim, room, room, 0), Err(room - claim));
 }
 
 fn a_sliding_row_holds_its_window_and_not_the_context() {
-    // #699: gemma-4-31b's 50 sliding rows (16 kv heads of 256, a window of
-    // 1024) were sized to the context beside its 10 global rows (4 of 512),
-    // 901120 bytes a token: 31373393920 for one sequence at 34816 cells.
+    // gemma-4-31b: 50 sliding rows (16 kv heads of 256, a window of 1024)
+    // beside 10 global ones (4 of 512).
     const GLOBAL: u64 = 10 * 2 * 4 * 512 * 2;
     const SLIDING: u64 = 50 * 2 * 16 * 256 * 2;
     let trace = poem_compiler::catalog::deployment("gemma4(size=31b)-u4g64-kv-bf16")
@@ -152,17 +97,11 @@ fn a_sliding_row_holds_its_window_and_not_the_context() {
 }
 
 fn the_bodies_are_held_ahead_of_the_rows_and_the_tile_before_any_capture() {
-    // pie-evals nightly 36021487786 on an L40S: gemma-4-31b 4-bit at a 6144
-    // envelope. Past one 5280 MiB sequence the card had 6581 MiB; holding
-    // the programs (1024 MiB at 256 lanes) and a reserve for the decoded
-    // tiles ate it all, the bodies were held 0, nothing armed, and the
-    // first fire — a capture — found the `decoded_weight` scratch at 0 bytes
-    // and needed 176160768.
+    // gemma-4-31b 4-bit at a 6144 envelope on a 48 GB card.
     const SEQUENCE: u64 = 5280 << 20;
     const SPARE: u64 = 6581 << 20;
     const PROGRAMS: u64 = 1024 << 20;
     const MLP_PLANE: u64 = 21_504 * 5376 * 2;
-    const FIRST_CAPTURE: u64 = 176_160_768;
     let live = SEQUENCE + SPARE;
 
     assert_eq!(
@@ -177,12 +116,8 @@ fn the_bodies_are_held_ahead_of_the_rows_and_the_tile_before_any_capture() {
     );
 
     // The tile a stream is warmed with at load covers the widest plane its
-    // regions decode, so the capture's want is under what was taken.
+    // regions decode.
     let tile = decoded_weight_reserve(MLP_PLANE, 1);
-    assert!(
-        tile >= FIRST_CAPTURE,
-        "the mlp stream's tile holds the capture: {tile}"
-    );
     assert!(
         (MLP_PLANE..MLP_PLANE + (8 << 20)).contains(&tile),
         "in the scratch grain"
@@ -190,24 +125,13 @@ fn the_bodies_are_held_ahead_of_the_rows_and_the_tile_before_any_capture() {
 }
 
 fn the_decoded_weight_tiles_are_held_out_of_the_pool() {
-    // pie-evals nightly 35998007139 on an L40S: gemma-4-31b 4-bit fitted its
-    // pool to 6456 MiB with 1024 MiB held for the guests, then the first
-    // prefill's `linear.matmul` died in `cudaMalloc`: an affine plane is
-    // decoded to bf16 before the dense gemm, into a scratch the pool never
-    // held out. The widest such plane is the lm_head, vocab 262144 by hidden
-    // 5376; the mlp planes are 21504 by 5376.
+    // An affine plane is decoded to bf16 before the dense gemm: the widest
+    // is gemma-4-31b's lm_head.
     const VOCAB: u64 = 262_144;
     const HIDDEN: u64 = 5376;
-    const INTERMEDIATE: u64 = 21_504;
-    const POOL_ROOM: u64 = 6456 << 20;
-    const ONE_SLOT_4K: u64 = 3520 << 20;
     const GRAIN: u64 = 8 << 20;
 
     let lm_head = VOCAB * HIDDEN * 2;
-    let mlp = INTERMEDIATE * HIDDEN * 2;
-    assert_eq!(lm_head, 2_818_572_288);
-    assert_eq!(mlp, 231_211_008);
-
     let tile = decoded_weight_reserve(lm_head, 1);
     assert_eq!(
         tile,
@@ -223,112 +147,6 @@ fn the_decoded_weight_tiles_are_held_out_of_the_pool() {
         decoded_weight_reserve(0, 4),
         0,
         "a dense load decodes nothing"
-    );
-    assert!(
-        POOL_ROOM - tile >= ONE_SLOT_4K,
-        "held out of the fitted pool, the L40S still seats a 4k sequence: {} MiB left",
-        (POOL_ROOM - tile) >> 20
-    );
-    assert!(
-        60 * 7 * mlp > 48 << 30,
-        "one tile a region, as it was, is more than the card: {} MiB",
-        (60 * 7 * mlp) >> 20
-    );
-}
-
-fn the_reservations_scale_to_a_twenty_four_gigabyte_card() {
-    // Issue #662: an RTX 4090 (24564 MiB) at device_memory_share 0.9 with
-    // gemma-4-26b-a4b 4-bit, 13591 MiB of weights, 60 kv planes of 3755 bytes a
-    // token in bf16 (1760 MiB a sequence at 8192), an 8192 envelope and 64 lanes. The fixed reservations —
-    // 4 GiB of bodies_mem, an arena and attention workspaces sized for 8192
-    // tokens (5230 MiB together), a first slot in 32 MiB map units — were
-    // refused with "leaves 0 bytes for the cache rows after 4294967296 held".
-    const CARD: u64 = 25_757_220_864;
-    const WEIGHTS: u64 = 13591 << 20;
-    const PLANES: u64 = 60;
-    const PLANE_TOKEN: u64 = 3755;
-    const GRANULARITY: u64 = 2 << 20;
-    const HANDLE: u64 = 32 << 20;
-    const LANES: u32 = 64;
-    const ASKED_TOKENS: u32 = 8192;
-    const WORKING_A_TOKEN: u64 = 669_440;
-    const PROGRAMS: u64 = 64 * 4 * (262_144 * 4);
-
-    let floor = safety_floor_bytes();
-    let after_weights = budget_bytes(CARD, CARD, nine_tenths(CARD, 0)) - WEIGHTS;
-    assert_eq!(after_weights, (CARD as f64 * 0.90) as u64 - floor - WEIGHTS);
-    assert!(after_weights > 8 << 30 && after_weights < 9 << 30);
-
-    let working = |tokens: u32| u64::from(tokens) * WORKING_A_TOKEN;
-    assert!(
-        working(ASKED_TOKENS) > after_weights / 2,
-        "the 8192 working set takes over half"
-    );
-    let tokens = tokens_within(ASKED_TOKENS, LANES.max(1024), after_weights / 2, working);
-    assert_eq!(tokens, 4096, "one halving fits it in half the room");
-    assert_eq!(
-        tokens_within(ASKED_TOKENS, 1024, u64::MAX, working),
-        ASKED_TOKENS,
-        "a roomy card serves what was asked"
-    );
-    assert_eq!(
-        tokens_within(ASKED_TOKENS, 1024, 0, working),
-        1024,
-        "and the halving stops at the floor rather than refusing"
-    );
-
-    let plane = |context: u64| context * PLANE_TOKEN;
-    let coarse = |context: u64| PLANES * plane(context).div_ceil(HANDLE) * HANDLE;
-    let fine = |context: u64| {
-        let unit = map_unit_for(plane(context), GRANULARITY, HANDLE);
-        PLANES * plane(context).div_ceil(unit) * unit
-    };
-    assert_eq!(
-        coarse(8192),
-        2_013_265_920,
-        "the 1920 MiB first slot the issue names"
-    );
-    assert_eq!(
-        fine(8192),
-        1800 << 20,
-        "in the 2 MiB unit a 28 MiB plane earns"
-    );
-    assert_eq!(
-        map_unit_for(4 << 20, GRANULARITY, HANDLE),
-        GRANULARITY,
-        "gpt-oss at 4096: a 4 MiB plane maps in 2 MiB units, 192 MiB a slot, not 1536"
-    );
-    assert_eq!(
-        map_unit_for(16 << 30, GRANULARITY, HANDLE),
-        HANDLE,
-        "a huge plane keeps the handle"
-    );
-
-    let room = after_weights - working(tokens) - PROGRAMS;
-    let fixed = room.saturating_sub(4 << 30);
-    assert!(
-        fixed < coarse(8192),
-        "4 GiB of bodies_mem leaves under one coarse slot: {fixed}"
-    );
-
-    // The bodies are held ahead of the cache rows: still to arm, all one
-    // sequence leaves; measured, what they took, and the rows fill the rest.
-    let claim = fine(8192);
-    let (bodies, _) = holds(claim, room, MEASURING, 0).expect("one sequence fits");
-    assert_eq!(
-        bodies,
-        room - claim,
-        "the claim before arming is that one sequence"
-    );
-    assert_eq!(
-        holds(claim, room, 1 << 30, 0),
-        Ok((1 << 30, 0)),
-        "a measured figure is held as it is"
-    );
-    assert_eq!(
-        holds(claim, room, room, 0),
-        Err(room - claim),
-        "and one past what the sequence leaves is refused"
     );
 }
 

@@ -79,62 +79,6 @@ impl FrontendExpr {
             max,
         }
     }
-
-    pub(crate) fn to_ebnf(&self) -> String {
-        match self {
-            Self::Empty => "\"\"".to_string(),
-            Self::Literal(bytes) => quote_bytes(bytes),
-            Self::CharacterClass { negated, ranges } => {
-                let mut result = String::from("[");
-                if *negated {
-                    result.push('^');
-                }
-                for &(start, end) in ranges {
-                    push_class_codepoint(&mut result, start);
-                    if start != end {
-                        result.push('-');
-                        push_class_codepoint(&mut result, end);
-                    }
-                }
-                result.push(']');
-                result
-            }
-            Self::RuleRef(name) => name.clone(),
-            Self::Group(expr) => format!("({})", expr.to_ebnf()),
-            Self::Sequence(elements) => elements
-                .iter()
-                .map(Self::to_ebnf)
-                .collect::<Vec<_>>()
-                .join(" "),
-            Self::Choice(alternatives) => format!(
-                "({})",
-                alternatives
-                    .iter()
-                    .map(Self::to_ebnf)
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            ),
-            Self::Repeat { expr, min, max } => {
-                let inner = match expr.as_ref() {
-                    Self::Empty
-                    | Self::Literal(_)
-                    | Self::CharacterClass { .. }
-                    | Self::RuleRef(_)
-                    | Self::Group(_) => expr.to_ebnf(),
-                    _ => format!("({})", expr.to_ebnf()),
-                };
-                let suffix = match (*min, *max) {
-                    (0, None) => "*".to_string(),
-                    (1, None) => "+".to_string(),
-                    (0, Some(1)) => "?".to_string(),
-                    (min, None) => format!("{{{},}}", min),
-                    (min, Some(max)) if min == max => format!("{{{}}}", min),
-                    (min, Some(max)) => format!("{{{},{}}}", min, max),
-                };
-                format!("{}{}", inner, suffix)
-            }
-        }
-    }
 }
 
 impl FrontendGrammar {
@@ -150,17 +94,6 @@ impl FrontendGrammar {
 
     pub(crate) fn to_grammar(&self) -> Result<Grammar> {
         Lowerer::new(self).lower()
-    }
-
-    pub(crate) fn to_ebnf(&self) -> String {
-        let mut result = String::new();
-        for rule in &self.rules {
-            result.push_str(&rule.name);
-            result.push_str(" ::= ");
-            result.push_str(&rule.body.to_ebnf());
-            result.push('\n');
-        }
-        result
     }
 }
 
@@ -262,39 +195,5 @@ impl<'a> Lowerer<'a> {
                 return name;
             }
         }
-    }
-}
-
-fn quote_bytes(bytes: &[u8]) -> String {
-    let mut result = String::from("\"");
-    for &byte in bytes {
-        match byte {
-            b'\\' => result.push_str("\\\\"),
-            b'"' => result.push_str("\\\""),
-            b'\n' => result.push_str("\\n"),
-            b'\r' => result.push_str("\\r"),
-            b'\t' => result.push_str("\\t"),
-            0x20..=0x7e => result.push(byte as char),
-            _ => result.push_str(&format!("\\x{:02x}", byte)),
-        }
-    }
-    result.push('"');
-    result
-}
-
-fn push_class_codepoint(result: &mut String, codepoint: u32) {
-    match codepoint {
-        0x5c => result.push_str("\\\\"),
-        0x5d => result.push_str("\\]"),
-        0x5e => result.push_str("\\^"),
-        0x2d => result.push_str("\\-"),
-        0x0a => result.push_str("\\n"),
-        0x0d => result.push_str("\\r"),
-        0x09 => result.push_str("\\t"),
-        value if (0x20..=0x7e).contains(&value) => {
-            result.push(char::from_u32(value).unwrap());
-        }
-        value if value <= 0xffff => result.push_str(&format!("\\u{:04x}", value)),
-        value => result.push_str(&format!("\\U{:08x}", value)),
     }
 }

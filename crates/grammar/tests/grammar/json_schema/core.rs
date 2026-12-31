@@ -1,11 +1,6 @@
 use ::grammar::json_schema::{JsonSchemaOptions, json_schema_to_grammar};
 
 #[test]
-fn core_every_case() {
-    test_object_min_gt_max_properties_error();
-    test_object_required_exceeds_max_properties_error();
-}
-
 fn test_object_min_gt_max_properties_error() {
     let schema = r#"{"type": "object", "minProperties": 5, "maxProperties": 2}"#;
     let opts = JsonSchemaOptions {
@@ -22,6 +17,7 @@ fn test_object_min_gt_max_properties_error() {
     );
 }
 
+#[test]
 fn test_object_required_exceeds_max_properties_error() {
     let schema = r#"{
         "type": "object",

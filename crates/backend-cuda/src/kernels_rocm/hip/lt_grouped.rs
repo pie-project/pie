@@ -1,7 +1,7 @@
 //! hipBLASLt's grouped-GEMM kernels, launched from Rust without
-//! `hipblaslt_ext::GroupedGemm` (a C++ class): the routed experts of a
-//! prefill as one launch whose per-group sizes and pointers live in device
-//! memory, so a routing kernel writes them and a graph can hold the launch.
+//! `hipblaslt_ext::GroupedGemm` (a C++ class): one launch whose per-group
+//! sizes and pointers live in device memory, so a kernel writes them (how many
+//! rows of an lm head are live) and a graph can hold the launch.
 //!
 //! The logic file (zlib-compressed msgpack) names the grouped solutions and
 //! their tiles; the code object, unbundled from its compressed offload
@@ -26,11 +26,10 @@
 //!
 //! hipBLASLt's own grouped heuristic offers nothing for these libraries (a
 //! `FreeSize` table); which tile a shape takes is the device profile's
-//! (`kernel.moe.lt_tile_*`).
+//! (`kernel.gemm.live_tile_*`).
 //!
 //! Guards: the hipBLASLt version must be a known major.minor, and only
 //! solutions whose argument contract matches the one above are offered.
-//! `tests/lt_grouped.rs` checks the results on a ROCm bump.
 #![allow(unsafe_code)]
 
 use core::ffi::{c_int, c_void};
@@ -107,7 +106,6 @@ impl Solution {
 
 /// A loaded grouped library: its launchable solutions and its code object.
 pub struct Library {
-    pub dtype: Dtype,
     pub solutions: Vec<Solution>,
     module: sys::Module,
     cus: u32,
@@ -237,7 +235,6 @@ impl Library {
             return Err(format!("hipModuleLoadData({stem}.co) answered {status}"));
         }
         Ok(Self {
-            dtype,
             solutions,
             module,
             cus: super::multiprocessors(device as u32).map_err(|e| e.to_string())?,

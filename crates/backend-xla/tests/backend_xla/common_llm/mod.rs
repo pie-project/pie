@@ -2,8 +2,6 @@
 //! engine and fired as the runtime fires them: the bitwise gates between
 //! two builds read what these fires answer.
 
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 
 use backend_xla::{DeviceBoot, Xla};

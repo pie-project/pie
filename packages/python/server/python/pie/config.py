@@ -129,7 +129,6 @@ class EngineConfig:
 @dataclass
 class OffloadConfig:
     prefill_min_suffix_tokens: Optional[int] = None
-    transfer: Optional[str] = None
     listen: Optional[str] = None
 
 

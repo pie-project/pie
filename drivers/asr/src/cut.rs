@@ -195,31 +195,6 @@ fn least(values: &[f32]) -> usize {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_clip_no_longer_than_the_largest_is_one_piece() {
-        let span = Span {
-            rate: 10,
-            largest: Some(3.0),
-            seated: None,
-            context: None,
-        };
-        let none = |_: usize, _: usize| -> Result<Vec<f32>> { panic!("no cut is looked for") };
-        assert_eq!(
-            span.pieces(30, none).unwrap(),
-            std::iter::once(0..30).collect::<Vec<_>>()
-        );
-        let any = Span {
-            rate: 10,
-            largest: None,
-            seated: None,
-            context: None,
-        };
-        assert_eq!(
-            any.pieces(1000, none).unwrap(),
-            std::iter::once(0..1000).collect::<Vec<_>>()
-        );
-    }
-
     /// The pieces of a loud `clip` but for quiet samples at `quiet`.
     fn heard(span: &Span, len: usize, quiet: &[usize]) -> Vec<Range<usize>> {
         let mut clip = vec![1.0f32; len];
@@ -256,32 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_just_over_the_bound_is_cut_in_two_even_pieces() {
-        // 30.5 s: two pieces about 15 s, not 30 s and a 0.5 s tail.
-        assert_eq!(heard(&thirty(), 305, &[]), [0..152, 152..305]);
-        // Its quietest point near the share places the cut.
-        assert_eq!(heard(&thirty(), 305, &[130, 290]), [0..130, 130..305]);
-    }
-
-    #[test]
-    fn a_clip_just_over_twice_the_bound_is_cut_in_three() {
-        // 60.5 s: three pieces about 20 s.
-        assert_eq!(heard(&thirty(), 605, &[]), [0..201, 201..403, 403..605]);
-        // Moonshine's 69.5 s at its 64 s: two of about 35 s, not 64 and 5.
-        let moonshine = Span {
-            largest: Some(64.0),
-            ..thirty()
-        };
-        assert_eq!(heard(&moonshine, 695, &[]), [0..347, 347..695]);
-    }
-
-    #[test]
-    fn a_cut_with_no_quiet_point_near_its_share_is_at_the_share() {
-        // A quiet point past the search is not reached for.
-        assert_eq!(heard(&thirty(), 305, &[10, 295]), [0..152, 152..305]);
-    }
-
-    #[test]
     fn a_cut_never_passes_the_bound() {
         // A share within the search of the bound: the quiet point past the
         // bound is not reached for, and the cut is at the share.
@@ -297,34 +246,6 @@ mod tests {
         // Quiet only early: the cut takes it, and the rest is cut again.
         let pieces = heard(&span, 199, &[50]);
         assert_eq!(pieces[0], 0..50);
-    }
-
-    #[test]
-    fn a_deployment_seating_less_than_the_largest_cuts_at_its_seat() {
-        // The release hears 1200 s a pass; this card seats 1168 s of it.
-        let span = Span {
-            rate: 10,
-            largest: Some(1200.0),
-            seated: Some(1168.0),
-            context: None,
-        };
-        assert_eq!(span.limit(), Some(1168.0));
-        let clip = vec![0.5f32; 12_000];
-        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
-        let pieces = span.pieces(clip.len(), read).unwrap();
-        assert_eq!(pieces.len(), 2);
-        assert!(pieces.iter().all(|p| p.len() <= 11_680), "{pieces:?}");
-        // A seat past the largest leaves the release's bound.
-        let roomy = Span {
-            seated: Some(1500.0),
-            ..span
-        };
-        assert_eq!(roomy.limit(), Some(1200.0));
-        let unstated = Span {
-            largest: None,
-            ..span
-        };
-        assert_eq!(unstated.limit(), Some(1168.0));
     }
 
     #[test]

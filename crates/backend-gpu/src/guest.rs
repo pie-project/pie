@@ -404,11 +404,15 @@ const SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// tab, which has no thread to count on, only the first).
 pub fn pipelines<T: Send>(calls: usize, build: impl Fn(usize) -> T + Sync) -> Vec<T> {
     tracing::info!(
+        target: engine::starting::TARGET,
         "compiling {calls} guest pipelines: a first start on a device can take minutes, \
          later ones take seconds"
     );
     told(calls, SAID_EVERY, build, |done| {
-        tracing::info!("compiling guest pipelines: {done} of {calls} done");
+        tracing::info!(
+            target: engine::starting::TARGET,
+            "compiling guest pipelines: {done} of {calls} done"
+        );
     })
 }
 

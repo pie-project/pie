@@ -136,9 +136,6 @@ wasmtime = { version = "49.0.2", default-features = false, features = ["pulley"]
 
 [features]
 default = []
-profile-fire = []
-# Test fills of memory nothing should read.
-test-slot-fill = []
 
 [dev-dependencies]
 backend-cpu = { path = "../backend-cpu" }

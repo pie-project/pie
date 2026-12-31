@@ -3,7 +3,7 @@
 //! from a release of its smallest size, named as its published release
 //! names its tensors.
 
-use crate::common::{Dtype, Release, Tensors, reads_whole, reads_whole_without};
+use crate::common::{Dtype, Release, Tensors, program, reads_whole, reads_whole_without};
 
 /// A tensor as a release holds one: name, shape and safetensors dtype.
 type Held = (String, Vec<u64>, &'static str);
@@ -70,6 +70,39 @@ fn mlx(bits: u64, rows: u64, columns: u64) -> Form {
         (".scales", vec![rows, columns / 64], "F16"),
         (".biases", vec![rows, columns / 64], "F16"),
     ]
+}
+
+/// mlx_lm splits GigaChat's latent up-projection in two and packs each half in
+/// groups along its own columns. The import joins them in bf16, whatever
+/// codes the halves hold.
+#[test]
+fn a_projection_joined_of_packed_halves_is_held_in_bf16() {
+    for bits in [4, 8] {
+        let mut tensors = Tensors::new("model.");
+        tensors.put("embed_tokens.weight", &[128256, 2560]);
+        tensors.put(
+            "layers.0.input_layernorm.gate_up_projection.weight",
+            &[16, 2560],
+        );
+        for (half, rows, cols) in [("embed_q", 512, 128), ("unembed_out", 128, 512)] {
+            let stem = format!("layers.0.self_attn.{half}");
+            let words = [32, rows, cols * bits / 32];
+            tensors.put_as(format!("{stem}.weight"), &words, Dtype::U32);
+            tensors.put(format!("{stem}.scales"), &[32, rows, cols / 64]);
+            tensors.put(format!("{stem}.biases"), &[32, rows, cols / 64]);
+        }
+        let release = tensors.release();
+        let source = checkpoint::file::snapshot::open(release.path()).expect("it opens");
+        let stored = program("gigachat4.poem", &["layers=1", "mla_every=1"])
+            .stored_precisions(&source)
+            .unwrap_or_else(|why| panic!("{bits} bits: {why:#}"));
+        // (what is held in bf16 is not named among them)
+        let held = stored.get("layers.0.mixer.kv_b_proj");
+        assert!(
+            held.is_none_or(|held| held.dtype == poem::Dtype::Bf16),
+            "{bits} bits: {held:?}"
+        );
+    }
 }
 
 mod deepseek3 {

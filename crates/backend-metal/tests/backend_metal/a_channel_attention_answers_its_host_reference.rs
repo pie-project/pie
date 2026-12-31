@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A channel attention answers a host reference: two clips of a fire, one
 //! of fewer rows than a simdgroup holds.
 
@@ -11,10 +10,10 @@ use poem_ir::Dtype;
 
 #[test]
 fn a_channel_attention_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     let upload = |bytes: &[u8]| {

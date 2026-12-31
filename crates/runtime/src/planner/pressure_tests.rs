@@ -4,14 +4,10 @@
 
 use super::*;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::rs::RsUnits;
-
-/// The default cluster policy's full mark (`FULL_PRESSURE`).
-const SATURATED: u8 = 240;
 
 /// Each tier's `(free, total)` and what of it only idle cache holds.
 #[derive(Default)]
@@ -20,17 +16,9 @@ struct TierPool {
     device_cache: u32,
     host: (u32, u32),
     rs_host: (RsUnits, RsUnits),
-    disk: (u32, u32),
-    host_cache: u32,
-    disk_cache: u32,
-    /// The capacity census (none: no gate).
-    census: Option<super::pool::CapacityCensus>,
 }
 
 impl PoolPort for TierPool {
-    fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
     fn drop_disallowed(&self) -> usize {
         0
     }
@@ -43,9 +31,6 @@ impl PoolPort for TierPool {
     fn host_stats(&self) -> (u32, u32) {
         self.host
     }
-    fn disk_stats(&self) -> (u32, u32) {
-        self.disk
-    }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         self.rs_host
     }
@@ -54,9 +39,6 @@ impl PoolPort for TierPool {
     }
     fn reclaimable_idle(&self) -> u32 {
         self.device_cache
-    }
-    fn idle_below_device(&self) -> (u32, u32) {
-        (self.host_cache, self.disk_cache)
     }
     fn suspend_capable(&self) -> bool {
         self.host.1 > 0
@@ -78,47 +60,10 @@ impl PoolPort for TierPool {
     fn reclaim_sharing(&self, _working_sets: &[crate::store::rs::RsWorkingSetId]) -> usize {
         0
     }
-    fn prepare_sweep(
-        &self,
-        _keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        _room: usize,
-        _order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        _wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
-    fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
-    fn capacity_census(&self) -> Option<super::pool::CapacityCensus> {
-        self.census
-    }
 }
 
 fn bucket(pool: TierPool) -> u8 {
     ResidencyPlanner::new(Arc::new(pool) as Arc<dyn PoolPort>).kv_pressure_bucket()
-}
-
-/// A bounded host tier's shape: 1350 host and 5400 disk pages.
-const HOST: u32 = 1350;
-const DISK: u32 = 5400;
-
-#[test]
-fn host_and_disk_full_of_idle_cache_on_an_idle_worker_admit() {
-    let b = bucket(TierPool {
-        device: (512, 1024),
-        host: (0, HOST),
-        disk: (0, DISK),
-        host_cache: HOST,
-        disk_cache: DISK,
-        ..Default::default()
-    });
-    assert!(
-        b < SATURATED,
-        "idle cache below the device held a launch: {b}"
-    );
-    // Device half full, nothing below it live: the device term alone.
-    assert_eq!(b, 128);
 }
 
 #[test]
@@ -145,7 +90,9 @@ fn kv_shortage_reclaims_idle_recurrent_checkpoint() {
     use crate::store::registry::{EngineStores, get, register_model_with_chunks};
     use crate::store::rs::RsGeometry;
 
-    let shared = Arc::new(Mutex::new(crate::store::shared::tests::pool()));
+    let shared = Arc::new(Mutex::new(
+        crate::store::shared::SharedPool::new(&crate::store::shared::tests::facts()).unwrap(),
+    ));
     let engines = [EngineStores {
         shared: Some(shared),
         ..EngineStores::default()
@@ -232,9 +179,6 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
         locus: (usize, usize),
     }
     impl PoolPort for LocatedPool {
-        fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-            None
-        }
         fn drop_disallowed(&self) -> usize {
             0
         }
@@ -247,9 +191,6 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
         fn host_stats(&self) -> (u32, u32) {
             (32, 32)
         }
-        fn disk_stats(&self) -> (u32, u32) {
-            (0, 0)
-        }
         fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
             Default::default()
         }
@@ -258,9 +199,6 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
         }
         fn reclaimable_idle(&self) -> u32 {
             0
-        }
-        fn idle_below_device(&self) -> (u32, u32) {
-            (0, 0)
         }
         fn suspend_capable(&self) -> bool {
             true
@@ -281,18 +219,6 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
         fn release_rs(&self, _grant: crate::store::rs::RsGrant) {}
         fn reclaim_sharing(&self, _working_sets: &[crate::store::rs::RsWorkingSetId]) -> usize {
             0
-        }
-        fn prepare_sweep(
-            &self,
-            _keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-            _room: usize,
-            _order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-            _wanted: usize,
-        ) -> Option<crate::store::kv::KvResidencyTxn> {
-            None
-        }
-        fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-            None
         }
     }
 
@@ -366,46 +292,4 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
 
     unregister_residency(pid_older);
     unregister_residency(pid_newer);
-}
-
-// A kv list of no bytes holds 2^26 pages a chunk: priced through it, the
-// guest state's bytes wrapped a u64 past ~256 GiB and the census came out
-// near nothing. It counts in chunks instead, its pages left out.
-#[test]
-fn a_census_beside_a_kv_list_of_no_bytes_counts_chunks_exactly() {
-    const CHUNK: u64 = 16 << 20;
-    let footprint = (1u64 << 40) + 1;
-    let census = super::pool::census_of(&super::pool::CensusParts {
-        state_chunks: 1000,
-        host_chunks: 2000,
-        per_chunk: 1,
-        chunk_bytes: CHUNK,
-        kv: crate::store::kv::KvCensus::default(),
-        footprint,
-        on_disk: 0,
-        slack: 3 * CHUNK,
-        rs: 7,
-        vm_swap_pages: 0,
-    })
-    .expect("a census");
-    assert_eq!(
-        (census.whole, census.held, census.slack),
-        (3000, footprint.div_ceil(CHUNK) + 7, 3)
-    );
-    // Priced at many pages a chunk, the same bytes count exactly too:
-    // four pages a byte, past a u64 had they been multiplied out in one.
-    let parts = |per_chunk| super::pool::CensusParts {
-        state_chunks: 1000,
-        host_chunks: 2000,
-        per_chunk,
-        chunk_bytes: CHUNK,
-        kv: crate::store::kv::KvCensus::default(),
-        footprint,
-        on_disk: 0,
-        slack: 0,
-        rs: 0,
-        vm_swap_pages: 0,
-    };
-    let wide = super::pool::census_of(&parts(1 << 26)).expect("a census");
-    assert_eq!(wide.held, footprint * 4);
 }

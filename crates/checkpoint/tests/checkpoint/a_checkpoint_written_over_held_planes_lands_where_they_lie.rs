@@ -43,7 +43,6 @@ fn checkpoint() -> (tempfile::TempDir, ModelContract) {
                 vec![5, 2],
             ),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     (dir, contract)

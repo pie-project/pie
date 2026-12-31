@@ -2,43 +2,7 @@
 
 use backend_gpu::backend::Tactics as _;
 use backend_gpu::kernels_slang::Tier;
-use backend_vulkan::tuning::{Limits, Tuning};
-
-/// A device that lists no bf16 matrices takes at every row count the tactic
-/// it had before there was a tile of them; one that does takes that tile
-/// where it took the tile of halves, and nowhere else.
-#[test]
-fn only_a_device_of_bf16_matrices_changes_its_tactic() {
-    let Some(gpu) = crate::gpu::Gpu::open() else {
-        eprintln!("not asked: no device");
-        return;
-    };
-    let device = &gpu.device;
-    let (profile, _) = backend_vulkan::chip::resolve(&device.chip(), None);
-    let limits = device.limits();
-    let had = Limits {
-        coopmat_bf16: false,
-        ..limits
-    };
-    let tier = <backend_vulkan::device::Api as backend_gpu::serve::Serve>::tier(device);
-    let (now, had) = (
-        Tuning::new(profile.clone(), limits),
-        Tuning::new(profile, had),
-    );
-    let takes = gpu.coopmat_bf16() && limits.shared_bytes >= 24 << 10;
-    eprintln!("bf16 matrices taken: {takes}");
-    for rows in [1, 16, 17, 64, 95, 96, 4096] {
-        let mut want = had.gemm(tier, rows);
-        assert_ne!(want.tier, Tier::Bf16Matrix);
-        if takes && want.tier == Tier::Coopmat {
-            want.tier = Tier::Bf16Matrix;
-        }
-        assert_eq!(now.gemm(tier, rows), want, "{rows} rows");
-        if !takes {
-            assert_eq!(now.gemm_tactics(tier, rows), had.gemm_tactics(tier, rows));
-        }
-    }
-}
+use backend_vulkan::tuning::Tuning;
 
 /// A device whose matrices cut their answers off is refused them, though its
 /// driver lists them: bf16's refused, a load multiplies by halves; both

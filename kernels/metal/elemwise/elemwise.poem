@@ -1,5 +1,5 @@
 # Metal Elementwise Kernel Manifest (`kernels/metal/elemwise/elemwise.poem`).
-# Tier-1 `configure(call, dev)` aligned 1:1 with real MSL `[[kernel]]` / `[[host_name]]`
+# `configure(call, dev)` aligned 1:1 with real MSL `[[kernel]]` / `[[host_name]]`
 # entrypoints and `[[buffer(0..N-1)]]` layouts in `kernels/metal/`.
 
 # The rows a call runs over: a routed value (an expert select's k rows a
@@ -1578,7 +1578,7 @@ kernel(
 )
 
 # ---------------------------------------------------------------------------
-# Direct Primitive Ops (Step 7): elemwise.{unary,binary,cast,rope,rope_axes}
+# Primitive ops: elemwise.{unary,binary,cast,rope,rope_axes}
 # ---------------------------------------------------------------------------
 
 def _log2(x):
@@ -2494,7 +2494,7 @@ kernel(
 )
 
 # ---------------------------------------------------------------------------
-# Migrated Fused Covers (previously in arms.poem):
+# Fused covers:
 #   fused.hadamard, fused.hc_gates, fused.hc_collapse, fused.hc_fold, fused.norm_gate
 # ---------------------------------------------------------------------------
 

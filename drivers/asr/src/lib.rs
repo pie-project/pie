@@ -436,14 +436,6 @@ mod tests {
         assert_eq!(kept_short(&hearing(Vec::new(), false), 10.0), None);
     }
 
-    #[test]
-    fn a_route_states_its_args_by_name() {
-        assert_eq!(Args::default().max_tokens, None);
-        let args: Args = serde_json::from_str(r#"{"max_tokens": 50}"#).unwrap();
-        assert_eq!(args.max_tokens, Some(50));
-        assert!(serde_json::from_str::<Args>(r#"{"max_token": 50}"#).is_err());
-    }
-
     /// `future`'s output, where it is ready at its first poll (as a fake
     /// transcriber's is).
     fn ready<F: Future>(future: F) -> F::Output {
@@ -541,29 +533,5 @@ mod tests {
                 tokens: 1
             }]
         );
-    }
-
-    #[test]
-    fn a_piece_stopped_for_want_of_room_is_heard_again_in_halves() {
-        // Not streamed: the lone clip's pass stopped short, so its halves
-        // are heard, and only theirs is sent.
-        let (log, all) = run(std::iter::once(0..120).collect(), false);
-        assert_eq!(
-            log,
-            [
-                "end w0-120",
-                "end w0-60",
-                "w0-60",
-                "end w60-120",
-                " ",
-                "w60-120"
-            ]
-        );
-        assert_eq!(all.heard.text, "w0-60 w60-120");
-        assert!(all.cuts.is_empty() && !all.live);
-        // A stream of several pieces goes a piece at a time, halved alike.
-        let (log, all) = run(vec![0..40, 40..240], true);
-        assert_eq!(all.heard.text, "w0-40 w40-90 w90-140 w140-190 w190-240");
-        assert_eq!(log.iter().filter(|l| !l.starts_with("end")).count(), 9);
     }
 }

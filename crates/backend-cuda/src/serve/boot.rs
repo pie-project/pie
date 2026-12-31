@@ -113,16 +113,6 @@ pub struct Knobs {
     /// under a matching key (`[engine] measure`, `pie-server --no-measure`):
     /// its roofline rates and its decode products' kernels.
     pub measuring: engine::rates::Measuring,
-    /// An expert-parallel group's rebalance: every this many steps (none,
-    /// the engine's default, which is never; 0, never), over the loads of
-    /// the last `expert_load_window` steps (none: as many as it waits),
-    /// each rewriting at most `expert_rebalance_moves` slots a layer and
-    /// only for a peak lowered by `expert_rebalance_gain` of the mean (none:
-    /// [`engine::placement::Limits::DEFAULT`]'s).
-    pub expert_rebalance_steps: Option<u32>,
-    pub expert_load_window: Option<u32>,
-    pub expert_rebalance_moves: Option<u32>,
-    pub expert_rebalance_gain: Option<f64>,
     /// The bytes of local memory a kernel thread may spill, reserved for
     /// every thread the device holds at once before the load reads the
     /// card's room (`[engine] spill_per_thread`); none, only what the
@@ -148,15 +138,9 @@ pub struct Knobs {
     /// a load of a draft head no body holds
     /// (`exports::head_unrecorded`).
     pub walked: bool,
-    /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
+    /// Disable all custom kernel covers (`--no-kernels` Reference Floor):
     /// execute every primitive op directly on the Reference Floor + `poem-loop`.
     pub no_kernels: bool,
-    /// Disable `poem-loop` `SynthRegion` chain fusion, so the Reference Floor
-    /// runs every primitive unfused.
-    pub disable_synth_regions: bool,
-    /// Bypass PQ-tree C1P seriation and compile with `ClassOrder::Identity`
-    /// (declaration order).
-    pub force_identity_order: bool,
     /// A test's graph mode, and recording mode where given (none: the
     /// profile's bodies), in place of serving's captured bodies.
     #[cfg(feature = "test-pins")]

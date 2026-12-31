@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A relative-position attention answers a host reference: two clips of a
 //! fire, whole and by chunks, at a head as wide as a kernel's column and at
 //! wider ones.
@@ -28,10 +27,10 @@ fn distance(rel_k: &[f32], c: usize, r: i64) -> Vec<f64> {
 
 #[test]
 fn a_relative_position_attention_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     let upload = |bytes: &[u8]| {

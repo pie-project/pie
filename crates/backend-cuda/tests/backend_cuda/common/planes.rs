@@ -91,3 +91,25 @@ pub fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
     poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
         .expect("a container of the plan's own planes is read by its own names")
 }
+
+/// `trace`'s floats, as `write` writes them, imported to the artifact a serve
+/// reads, and its contract.
+pub fn imported(
+    trace: &Trace,
+    write: impl FnOnce(&Path, &Trace),
+) -> (tempfile::TempDir, std::path::PathBuf, ModelContract) {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let floats = dir.path().join("floats.zt");
+    write(&floats, trace);
+    let artifact = dir.path().join("serving.zt");
+    checkpoint::testkit::artifact::import(
+        &floats,
+        &contract_of(&floats, trace),
+        &checkpoint::layout::Records::canonical(),
+        &artifact,
+    )
+    .unwrap_or_else(|why| panic!("{} imports: {why}", trace.name));
+    std::fs::remove_file(&floats).expect("the floats go");
+    let contract = contract_of(&artifact, trace);
+    (dir, artifact, contract)
+}

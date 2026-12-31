@@ -228,11 +228,11 @@ impl Task for Boot {
     }
 }
 
-/// Level from `RUST_LOG` (default `warn`), stderr as the writer; a host
+/// Level from `RUST_LOG` (default warnings, and what a start waits on), stderr as the writer; a host
 /// that already installed a subscriber keeps it.
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(server::EMBEDDED_LOG));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

@@ -58,7 +58,6 @@ pub struct Seated<'a> {
     pub group: Option<u32>,
     pub inputs: &'a [InputFeed],
     pub reports: u64,
-    pub tap: Option<&'a engine::fire::Tap>,
 }
 
 impl<'a> Seated<'a> {
@@ -91,7 +90,6 @@ impl<'a> Seated<'a> {
             group: None,
             inputs: &[],
             reports: 0,
-            tap: None,
         }
     }
 

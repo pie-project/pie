@@ -8,8 +8,9 @@ use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::Value;
 
-use super::calls::{Shape, arguments, tojson};
+use super::calls::Shape;
 use super::typescript;
+use crate::tools::schema::{arguments, tojson};
 
 pub const CALLS: &str = "<｜GCML｜tool_calls>";
 pub const SHAPE: Shape = Shape {

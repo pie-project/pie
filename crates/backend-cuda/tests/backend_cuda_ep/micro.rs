@@ -297,23 +297,3 @@ pub fn checkpoint(whole: &Trace, tag: &str) -> (Scratch, std::path::PathBuf) {
     write_checkpoint(&path, whole);
     (Scratch(dir), path)
 }
-
-/// A plane drawn on every core holds what one walk of the generator from
-/// its name's seed holds, value for value: the jump to each chunk's start
-/// is the steps before it.
-#[test]
-fn a_plane_drawn_on_every_core_is_the_walk_of_one_thread() {
-    let name = "layers.0.mlp.experts.gate_up";
-    let count = 3 << 20;
-    let mut seed = fnv(name);
-    let walked: Vec<u16> = (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            value(seed, crate::norm_plane::is_norm_plane(name))
-        })
-        .collect();
-    assert!(
-        values(name, count) == walked,
-        "the drawn plane is the walk's"
-    );
-}

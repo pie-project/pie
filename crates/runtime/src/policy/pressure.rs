@@ -4,8 +4,8 @@
 //! Three roles share memory. The governor decides how much a tier holds;
 //! PLEX decides what stays in it; the pool decides how it moves. A waiter
 //! short of room calls [`raise`] with what its tier is short of. The worker
-//! policy reads that as attrs on the worker (`pie/{device,host}-band`),
-//! beside the device's two ledger terms ([`Ledger`]). Attrs are not verbs.
+//! policy reads that as attrs on the worker (`pie/{device,host}-band`).
+//! Attrs are not verbs.
 //!
 //! No runtime responder answers pressure: the stores answer it by enacting
 //! the retention columns. Each tier holds the highest `retention/priority`
@@ -119,50 +119,6 @@ pub struct Bytes {
     pub act: u64,
 }
 
-/// One engine's device bytes outside its state pools, as the ledger
-/// (REDESIGN 2.1, 2.8) puts them to the policy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Ledger {
-    /// The model cache: weight atoms resident above the floor, what live
-    /// demand may take before any state gives way.
-    pub model: u64,
-    /// What the driver holds beside the engine's span (graph bodies,
-    /// modules, library workspaces), as the engine stated it at load
-    /// ([`::engine::chunk::ChunkFacts::outside_bytes`]).
-    pub outside: u64,
-}
-
-/// Per engine, its [`Ledger`]: `outside` as its load stated it, `model` as
-/// its governor last read it.
-static LEDGERS: RwLock<BTreeMap<usize, Ledger>> = RwLock::new(BTreeMap::new());
-
-/// `engine`'s model cache bytes now: what its governor reads each tick.
-pub fn set_model(engine: usize, model: u64) {
-    LEDGERS.write().unwrap().entry(engine).or_default().model = model;
-}
-
-/// What `engine`'s driver holds outside its span: a load fact, set once
-/// when the engine is registered.
-pub fn set_outside(engine: usize, outside: u64) {
-    LEDGERS.write().unwrap().entry(engine).or_default().outside = outside;
-}
-
-/// Every engine's ledger terms on `tier`, summed; none off the device.
-#[must_use]
-pub fn ledger(tier: Tier) -> Ledger {
-    if tier != Tier::Device {
-        return Ledger::default();
-    }
-    LEDGERS
-        .read()
-        .unwrap()
-        .values()
-        .fold(Ledger::default(), |sum, one| Ledger {
-            model: sum.model.saturating_add(one.model),
-            outside: sum.outside.saturating_add(one.outside),
-        })
-}
-
 /// What reads a tier's bytes. The stores' own reading ([`stores`]) stands
 /// until a pool installs a better one ([`install_meter`]).
 pub trait Meter: Send + Sync {
@@ -210,7 +166,6 @@ pub(crate) fn reset() {
     *GAUGES.lock().unwrap() = [Gauge::new(), Gauge::new()];
     *METER.write().unwrap() = None;
     SCALES.write().unwrap().clear();
-    LEDGERS.write().unwrap().clear();
 }
 
 /// Says that waiters on `tier` from `from` (an engine's planner) are short
@@ -247,11 +202,6 @@ pub fn raise(tier: Tier, from: usize, short_bytes: u64) {
     super::report(Event::TierPressure(tier, reading));
 }
 
-/// The waiters from `from` on `tier` are all served.
-pub fn relieve(tier: Tier, from: usize) {
-    raise(tier, from, 0);
-}
-
 /// Where `tier` stands now.
 pub fn reading(tier: Tier) -> Reading {
     let gauges = GAUGES.lock().unwrap();
@@ -286,13 +236,6 @@ pub fn scale_of(engine: usize) -> Scale {
         .unwrap_or_default()
 }
 
-/// The scale every engine shares, if known: they run one model.
-pub fn common_scale() -> Option<Scale> {
-    let scales = SCALES.read().unwrap();
-    let first = *scales.first()?;
-    scales.iter().all(|s| *s == first).then_some(first)
-}
-
 /// The installed meter's reading, or the stores'.
 pub fn meter_bytes(tier: Tier) -> Option<Bytes> {
     let meter = METER.read().unwrap().clone();
@@ -321,12 +264,11 @@ pub fn stores(tier: Tier) -> Option<Bytes> {
         let slot = |slots: u32| u64::from(slots).saturating_mul(scale.state_slot_bytes);
         let bytes = match tier {
             Tier::Device => {
-                let (capacity, out, wanted, kept) =
+                let (capacity, out, kept) =
                     store_registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| {
                         (
                             kv.capacity_pages(),
                             kv.pages_out(),
-                            kv.pages_wanted(),
                             kv.reclaimable_cache_pages(),
                         )
                     });
@@ -341,33 +283,11 @@ pub fn stores(tier: Tier) -> Option<Bytes> {
                     state,
                     live: page(u64::from(out.saturating_sub(kept)))
                         .saturating_add(slot(in_use.min(held))),
-                    wanted: page(u64::from(wanted.max(out))).saturating_add(slot(asked.max(held))),
+                    wanted: page(u64::from(out)).saturating_add(slot(asked.max(held))),
                     act: 0,
                 }
             }
-            Tier::Host => {
-                let (capacity, free, cached) =
-                    store_registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| {
-                        (
-                            kv.host_swap_capacity(),
-                            kv.host_swap_available(),
-                            kv.host_cache_pages(),
-                        )
-                    });
-                let rs = stores.rs.lock().unwrap();
-                let (slots, free_slots) = (rs.host_capacity().slots, rs.host_available().slots);
-                drop(rs);
-                let state = page(u64::from(capacity).saturating_sub(free as u64))
-                    .saturating_add(slot(slots.saturating_sub(free_slots)));
-                // Idle cache parked on the host is cache, not live.
-                Bytes {
-                    total: page(u64::from(capacity)).saturating_add(slot(slots)),
-                    state,
-                    live: state.saturating_sub(page(u64::from(cached))),
-                    wanted: state,
-                    act: 0,
-                }
-            }
+            Tier::Host => Bytes::default(),
         };
         sum = Bytes {
             total: sum.total.saturating_add(bytes.total),

@@ -1752,20 +1752,12 @@ impl Run<'_> {
             && elem == linear::gemm_sm100::Elem::E2m1
             && crate::kernels_cuda::linear::moe::select_mxfp4_atoms_takes(self.ctx(), route_t, x)
         {
-            // A routed GLU's rows land read back already.
-            let back = if self.lands_read_back(x_id)
-                && linear::glu::routed_e4m3_spans(&x)
-                && fmt == (act_quant::Format::E4m3 { gran: 128 })
-            {
-                x
-            } else {
-                let back = self.ctx().scratch_stream(
-                    OP,
-                    READ_BACK,
-                    x.rows as usize * x.width as usize * 2,
-                )? as u64;
-                act_quant::read_back(self.ctx(), OP, fmt, act_quant::Source::rows(x, None), back)?
-            };
+            let back =
+                self.ctx()
+                    .scratch_stream(OP, READ_BACK, x.rows as usize * x.width as usize * 2)?
+                    as u64;
+            let back =
+                act_quant::read_back(self.ctx(), OP, fmt, act_quant::Source::rows(x, None), back)?;
             let bank_codes =
                 crate::kernels_cuda::tensor::Tensor::new(codes.ptr, experts, n * k / 2, Dtype::U8);
             if crate::kernels_cuda::linear::moe::select_mxfp4_atoms(

@@ -778,29 +778,6 @@ pub fn standardize(
     Ok(f.mul(o, s)?)
 }
 
-/// `x * s`, `s` rounded to `x`'s element first, as the stated scalar lands
-/// (kernels-cuda `elemwise::mul_scalar<T>`: bf16, f16, f32); the new `x`.
-pub fn mul_scalar(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
-    const OP: &str = "elemwise.binary";
-    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
-    let s = match x.dtype {
-        Dtype::Bf16 => f32::from_bits(u32::from(crate::lower::stablehlo::hlo::bf16_bits(s)) << 16),
-        Dtype::F16 => f16_value(crate::lower::stablehlo::hlo::f16_bits(s)),
-        _ => s,
-    };
-    let v = x.f32(f);
-    Ok(f.scale(v, f64::from(s))?)
-}
-
-/// `silu(x * s)`, the new `x`.
-pub fn silu_scaled(f: &mut Func, s: f32, x: Operand) -> Result<Val, Error> {
-    const OP: &str = "elemwise.binary";
-    expect(OP, x, &[Dtype::Bf16, Dtype::F16, Dtype::F32])?;
-    let v = x.f32(f);
-    let v = f.scale(v, f64::from(s))?;
-    Ok(f.silu(v)?)
-}
-
 /// `x * s[0]`, a device scalar; the new `x`.
 pub fn scale(f: &mut Func, s: Operand, x: Operand) -> Result<Val, Error> {
     const OP: &str = "elemwise.binary";
@@ -906,17 +883,4 @@ pub fn res_blend(
     let p = f.broadcast(p, &[rows, c, hidden], &[0, 1])?;
     let blend = f.mul(all, p)?;
     Ok(f.reduce(blend, &[1], Fold::Sum)?)
-}
-
-/// The value of f16 bits.
-fn f16_value(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-    let exp = i32::from((bits >> 10) & 0x1F);
-    let man = f32::from(bits & 0x3FF);
-    match exp {
-        0 => sign * man * 2f32.powi(-24),
-        0x1F if man == 0.0 => sign * f32::INFINITY,
-        0x1F => f32::NAN,
-        _ => sign * (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
-    }
 }

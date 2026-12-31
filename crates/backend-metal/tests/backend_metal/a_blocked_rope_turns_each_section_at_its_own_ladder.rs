@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `elemwise.rope` by a grid's blocks on Metal (`MropeForm::Blocked`): each
 //! section of a head's pairs turns by its own axis at a ladder of its own, a
 //! pair half the turned columns apart, the columns past them untouched.
@@ -18,11 +16,10 @@ const THETA: f32 = 1.0e4;
 
 #[test]
 fn a_blocked_rope_turns_each_section_at_its_own_ladder() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     let width = HEADS * HEAD;
     let positions: Vec<i32> = (0..ROWS * 3).map(|at| (at * 7 % 46) as i32).collect();

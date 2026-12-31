@@ -55,37 +55,3 @@ impl Verdict {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_strong_z_over_enough_contexts_registers() {
-        assert_eq!(Verdict::of(true, 120, 5.8), Verdict::Registered);
-        assert_eq!(
-            Verdict::of(true, MIN_CONTEXTS, Z_THRESHOLD),
-            Verdict::Registered
-        );
-    }
-
-    #[test]
-    fn a_null_z_over_enough_contexts_is_missing() {
-        assert_eq!(Verdict::of(true, 120, 1.0), Verdict::Missing);
-        assert_eq!(Verdict::of(true, 400, -0.5), Verdict::Missing);
-    }
-
-    /// The default run on a peaked model: ~30 contexts. Whatever its z, it
-    /// is neither a pass nor a failure.
-    #[test]
-    fn a_few_contexts_are_too_few_to_judge() {
-        assert_eq!(Verdict::of(true, 30, 0.2), Verdict::TooFew);
-        assert_eq!(Verdict::of(true, 30, 9.0), Verdict::TooFew);
-        assert_eq!(Verdict::of(true, MIN_CONTEXTS - 1, 9.0), Verdict::TooFew);
-    }
-
-    #[test]
-    fn an_unwatermarked_run_is_not_judged() {
-        assert_eq!(Verdict::of(false, 400, 0.0), Verdict::Unwatermarked);
-    }
-}

@@ -286,9 +286,6 @@ pub struct Func {
     banks: std::collections::HashMap<u32, view::BankAt>,
     /// What views were materialized for (each a copy of the pool).
     materialized: Vec<String>,
-    /// Pool view reads by XLA's gather, not a DMA kernel call (see
-    /// [`Func::with_xla_reads`]).
-    xla_reads: bool,
     /// From this many rows a dot's wide activation is laid out before it
     /// (`tuning::DotBarrierRows`; 0 never).
     dot_barrier_rows: i64,
@@ -445,16 +442,6 @@ pub fn f16_bits(x: f32) -> u16 {
 pub type Branch<'a> = Box<dyn FnOnce(&mut Func) -> Built<Vec<Val>> + 'a>;
 
 impl Func {
-    /// `build` with pool view reads by XLA's gather rather than a DMA
-    /// kernel: a kernel call is a boundary XLA evicts fast-memory buffers
-    /// around, where the read sits between a producer and its consumer.
-    pub fn with_xla_reads<T>(&mut self, build: impl FnOnce(&mut Func) -> T) -> T {
-        let was = std::mem::replace(&mut self.xla_reads, true);
-        let out = build(self);
-        self.xla_reads = was;
-        out
-    }
-
     #[must_use]
     pub fn new(name: &str) -> Self {
         Self {
@@ -473,7 +460,6 @@ impl Func {
             views: std::collections::HashMap::new(),
             banks: std::collections::HashMap::new(),
             materialized: Vec::new(),
-            xla_reads: false,
             dot_barrier_rows: 0,
             shared: std::collections::HashMap::new(),
             chain_of: std::collections::HashMap::new(),
@@ -2477,17 +2463,6 @@ impl Func {
         let one = self.like_f(x, 1.0);
         let y = self.sub(one, y)?;
         self.mul(sign, y)
-    }
-
-    /// softplus(x) = log(1 + e^x), stable for large |x|.
-    pub fn softplus(&mut self, x: Val) -> Built<Val> {
-        let zero = self.like_f(x, 0.0);
-        let m = self.max(x, zero)?;
-        let a = self.abs(x);
-        let na = self.neg(a);
-        let e = self.exp(na);
-        let l = self.log1p(e);
-        self.add(m, l)
     }
 
     /// Softmax along `axis`, in `x`'s element type.

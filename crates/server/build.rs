@@ -54,8 +54,8 @@ fn main() {
 /// toolchain the repository pins, with this checkout's and cargo's paths
 /// remapped so a component names neither.
 fn build(workspace: &Path, target_dir: &Path) {
-    let root = std::fs::canonicalize(workspace.join("../../.."))
-        .expect("the checkout the inferlets lie in");
+    // (`fs::canonicalize` answers `\\?\C:\..` on Windows, which rustc never writes)
+    let root = (workspace.ancestors().nth(3)).expect("the checkout the inferlets lie in");
     let mut flags = vec![format!("--remap-path-prefix={}=/pie", root.display())];
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)

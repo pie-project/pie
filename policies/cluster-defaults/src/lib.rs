@@ -1,6 +1,6 @@
 //! What every built-in cluster policy does beside its own rows: a row for
-//! each pending process ([`Placement`]), the helpers every process may use
-//! ([`Helpers`]) and the pools every run is kept in ([`Pools`]). None sets
+//! each pending process ([`Placement`]) and the helpers every process may use
+//! ([`Helpers`]). None sets
 //! the alarm: each says when it wants the next look, and a policy sets the
 //! earliest ([`wake`]).
 
@@ -239,53 +239,15 @@ impl Helpers {
     }
 }
 
-/// The KV pools, the workers with no device tier, in order.
-pub fn pools() -> Vec<WorkerId> {
-    let mut pools: Vec<WorkerId> = snapshot::get_workers()
-        .into_iter()
-        .filter(|worker| worker.device().is_none())
-        .map(|worker| worker.id)
-        .collect();
-    pools.sort();
-    pools
-}
-
-/// `replication/workers`: every pool keeps a copy of what the workers cache.
-#[derive(Default)]
-pub struct Pools {
-    /// What the default was last written as; empty is the column's own.
-    written: Vec<WorkerId>,
-}
-
-impl Pools {
-    pub fn plan(&mut self) {
-        let pools = pools();
-        if pools == self.written {
-            return;
-        }
-        let written = match pools.as_slice() {
-            [] => {
-                replication::workers::clear();
-                Ok(())
-            }
-            some => replication::workers::set_default(some),
-        };
-        if written.is_ok() {
-            self.written = pools;
-        }
-    }
-}
-
-/// All three, for a policy whose own rows are the placement's.
+/// Both, for a policy whose own rows are the placement's.
 #[derive(Default)]
 pub struct Defaults {
     placement: Placement,
     helpers: Helpers,
-    pools: Pools,
 }
 
 impl Defaults {
-    /// [`Placement::plan`], then the helpers and the pools.
+    /// [`Placement::plan`], then the helpers.
     pub fn plan(
         &mut self,
         now: Mark,
@@ -294,7 +256,6 @@ impl Defaults {
     ) -> Option<Mark> {
         let again = self.placement.plan(now, named, running);
         self.helpers.plan();
-        self.pools.plan();
         again
     }
 }

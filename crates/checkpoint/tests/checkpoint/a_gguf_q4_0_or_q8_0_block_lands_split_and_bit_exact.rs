@@ -107,7 +107,6 @@ fn a_gguf_q4_1_block_lands_split_as_u4g32() {
         ModelContract {
             alignment: 256,
             tensors: vec![TensorContract::new("w", read, shape.clone(), to)],
-            groups: Vec::new(),
             factors: Default::default(),
         }
     };
@@ -170,7 +169,6 @@ fn a_gguf_q4_k_block_lands_split_as_u4g32() {
             vec![ROWS as i64, 256],
             to,
         )],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
@@ -258,7 +256,6 @@ fn a_gguf_q4_0_or_q8_0_block_lands_split_and_bit_exact() {
             TensorContract::new("w4", Expr::src("q4").cast(i4.clone()), shape.clone(), i4),
             TensorContract::new("w8", Expr::src("q8").cast(i8.clone()), shape, i8),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");

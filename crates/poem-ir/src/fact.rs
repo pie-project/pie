@@ -47,10 +47,6 @@ impl Builtin {
     }
 }
 
-/// Hard cap on distinct partitioned intervals per scalar regime axis across all
-/// active `.piepack`s (bounds `ClassTable` cardinality well below `MAX_CLASSES = 256`).
-pub const MAX_SCALAR_INTERVALS: usize = 4;
-
 /// Pass-entry scalar query geometry field partitionable by a `.piepack`
 /// `RegimeSplit` (`kv_len` is intentionally excluded so mixed-`kv_len` decode
 /// batches never trigger `sealed_declines` CUDA Graph misses).
@@ -69,7 +65,7 @@ impl ScalarField {
     }
 }
 
-/// Partitioned scalar axis over `cutpoints` (strictly ascending, `len < MAX_SCALAR_INTERVALS`):
+/// Partitioned scalar axis over `cutpoints` (strictly ascending):
 /// defines `cutpoints.len() + 1` mutually-exclusive intervals:
 /// - interval `0`: `val <= cutpoints[0]`
 /// - interval `i`: `cutpoints[i - 1] < val <= cutpoints[i]`
@@ -130,18 +126,15 @@ impl SwitchDecl {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     pub table: Vec<Fact>,
-    #[serde(default)]
     pub switches: Vec<SwitchDecl>,
     /// The side of a square patch block merged into one picture token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_block: Option<u32>,
     /// The model's trunk may take one picture across several fires.
-    #[serde(default)]
     pub split_picture_rows: bool,
     /// The model's pictures read their own rows ahead
     /// (`inputs.picture_ends()`): an engine whose attention cannot is
     /// refused them.
-    #[serde(default)]
     pub picture_ceilings: bool,
     /// Its load takes rows back from every state, short convolutions' alone
     /// too: their rows wait in a buffer until they are folded, where a load
@@ -196,7 +189,6 @@ pub struct Facts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seconds: Vec<(u32, u32)>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
-    #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,
 }
 
@@ -292,6 +284,16 @@ impl Facts {
     /// trace has not read it yet.
     pub fn builtin(&mut self, builtin: Builtin) -> Guard {
         self.bit_of(Fact::Builtin(builtin))
+    }
+
+    /// The bit of the rows of one-token lanes, if the trace reads it.
+    #[must_use]
+    pub fn single_token(&self) -> Option<u8> {
+        let bit = self
+            .table
+            .iter()
+            .position(|fact| *fact == Fact::Builtin(Builtin::SingleToken))?;
+        u8::try_from(bit).ok()
     }
 
     pub fn declare(&mut self, name: &str, values: &[&str]) -> Result<(), String> {
@@ -409,51 +411,6 @@ impl Facts {
         request
             .switch(name)
             .or_else(|| self.declared(name).map(SwitchDecl::default_value))
-    }
-
-    /// Register ordered cutpoints for a partitioned [`ScalarAxis`], returning
-    /// one mutually-exclusive [`Guard`] per interval (`cutpoints.len() + 1 <= MAX_SCALAR_INTERVALS`).
-    pub fn register_scalar_cutpoints(
-        &mut self,
-        field: ScalarField,
-        cutpoints: &[u32],
-    ) -> Result<Vec<Guard>, String> {
-        let mut sorted: Vec<u32> = cutpoints.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let intervals = sorted.len() + 1;
-        if intervals > MAX_SCALAR_INTERVALS {
-            return Err(format!(
-                "scalar axis {field:?} requests {intervals} intervals (cutpoints {sorted:?}), \
-                 exceeding MAX_SCALAR_INTERVALS = {MAX_SCALAR_INTERVALS}"
-            ));
-        }
-        if let Some(existing) = self.scalar_axes.iter_mut().find(|a| a.field == field) {
-            existing.cutpoints.extend(sorted);
-            existing.cutpoints.sort_unstable();
-            existing.cutpoints.dedup();
-            if existing.intervals() > MAX_SCALAR_INTERVALS {
-                return Err(format!(
-                    "merged scalar axis {field:?} has {} intervals, exceeding {MAX_SCALAR_INTERVALS}",
-                    existing.intervals()
-                ));
-            }
-        } else {
-            self.scalar_axes.push(ScalarAxis {
-                field,
-                cutpoints: sorted,
-            });
-        }
-        let n = self
-            .scalar_axes
-            .iter()
-            .find(|a| a.field == field)
-            .map_or(1, ScalarAxis::intervals);
-        let mut guards = Vec::with_capacity(n);
-        for index in 0..n as u8 {
-            guards.push(self.bit_of(Fact::ScalarInterval { field, index }));
-        }
-        Ok(guards)
     }
 
     /// The word a request's rows are classified by.

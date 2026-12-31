@@ -25,11 +25,10 @@ use ::policy::runtime::wit::Tier;
 use ::policy::tables::{self, Refusal, Subject, Value};
 use client::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
 use fabric::control::{
-    BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
-    Health, PlacementView, PoolOrders, ProcessEvent, ReplicateOrder, Role, RoutingTable,
-    ShareGrants,
+    BudgetDirective, BudgetDirectives, DirectoryView, GatewayDecisions, Health, PlacementView,
+    ProcessEvent, Role, RoutingTable, ShareGrants,
 };
-use ids::{GatewayId, PoolId, WorkerId};
+use ids::{GatewayId, WorkerId};
 use tokio::sync::watch;
 
 /// The columns a cluster of pie gateways enacts. Every worker that links to
@@ -37,7 +36,6 @@ use tokio::sync::watch;
 const SUPPORTED: &[&str] = &[
     tables::PLACEMENT_WORKERS,
     tables::PLACEMENT_HELPERS,
-    tables::REPLICATION_WORKERS,
     tables::SHARE_GROUPS,
     tables::MEMORY_BUDGETS,
 ];
@@ -121,10 +119,6 @@ struct Tables {
     /// on, best first.
     helpers: HashMap<String, Vec<WorkerId>>,
     helpers_default: Option<Vec<WorkerId>>,
-    /// `replication/workers` rows: by prefix (a working set, and its first
-    /// tokens or all of it), the workers to hold a copy of it.
-    replicas: HashMap<(String, Option<u32>), Vec<WorkerId>>,
-    replicas_default: Option<Vec<WorkerId>>,
     /// Notes on a process, passed on with it: the worker plane reads them
     /// as `cluster/note/<writer>/<name>`.
     notes: HashMap<String, BTreeMap<String, String>>,
@@ -136,7 +130,7 @@ struct Tables {
     /// it was made at, so a revoke or a re-grant is a new id everywhere.
     share_version: u64,
     /// `pie:policy/memory-budgets` rows and default, versioned.
-    budgets: BTreeMap<BudgetTarget, BudgetDirective>,
+    budgets: BTreeMap<String, BudgetDirective>,
     budgets_default: Option<BudgetDirective>,
     budgets_version: u64,
 }
@@ -153,10 +147,6 @@ struct Shared {
     /// Each gateway's live processes: a default row reaches them.
     live: Mutex<HashMap<GatewayId, HashSet<u64>>>,
     views: Mutex<HashMap<GatewayId, watch::Sender<GatewayDecisions>>>,
-    pool_views: Mutex<HashMap<PoolId, watch::Sender<PoolOrders>>>,
-    /// The directory as last heard: the copies replication asks for are
-    /// the ones it does not show.
-    directory: RwLock<Arc<DirectoryView>>,
 }
 
 /// The cluster policies, running.
@@ -211,10 +201,6 @@ impl Host {
         let config = Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
             deadline_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
-            // The port's thread keeps the time and runs the rounds.
-            // plex-host documents `manual` for scenario tests; a port that
-            // keeps the time is the same mode.
-            manual: true,
             ..Config::default()
         };
         let host = PlexHost::new(config.clone());
@@ -233,8 +219,6 @@ impl Host {
             terminated: Mutex::default(),
             live: Mutex::default(),
             views: Mutex::default(),
-            pool_views: Mutex::default(),
-            directory: RwLock::default(),
         });
         let (events, rx) = channel();
         std::thread::Builder::new()
@@ -301,25 +285,10 @@ impl Host {
         if let Some(view) = views.get(&gateway) {
             return view.subscribe();
         }
-        let courier = views.keys().all(|other| other.0 > gateway.0);
-        let mut view = decisions_of(&self.shared, gateway, courier);
+        let mut view = decisions_of(&self.shared, gateway);
         view.epoch = NO_POLICY + 1;
         let (tx, rx) = watch::channel(view);
         views.insert(gateway, tx);
-        rx
-    }
-
-    /// Replication orders targeting `pool`, delivered directly over the
-    /// controller link without hopping through a gateway.
-    pub fn pool_orders(&self, pool: PoolId) -> watch::Receiver<PoolOrders> {
-        let mut views = self.shared.pool_views.lock().unwrap();
-        if let Some(view) = views.get(&pool) {
-            return view.subscribe();
-        }
-        let mut view = pool_orders_of(&self.shared, pool);
-        view.epoch = NO_POLICY + 1;
-        let (tx, rx) = watch::channel(view);
-        views.insert(pool, tx);
         rx
     }
 
@@ -352,8 +321,7 @@ impl Host {
 }
 
 /// `gateway`'s view as the rows leave it now, epoch 0.
-/// `courier`: this gateway carries the copies replication asks for.
-fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDecisions {
+fn decisions_of(shared: &Shared, gateway: GatewayId) -> GatewayDecisions {
     let mine = |id: &str| {
         at_gateway(id)
             .filter(|(g, _)| *g == gateway)
@@ -418,7 +386,7 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
         rows: tables
             .budgets
             .iter()
-            .map(|(target, directive)| (target.clone(), *directive))
+            .map(|(worker, directive)| (worker.clone(), *directive))
             .collect(),
         default: tables.budgets_default,
     };
@@ -448,154 +416,22 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
         heard,
         placements: placements.into_iter().collect(),
         terminated,
-        replicate: if courier {
-            worker_orders(shared)
-        } else {
-            Vec::new()
-        },
         share,
         budgets,
     }
 }
 
-fn worker_orders(shared: &Shared) -> Vec<ReplicateOrder> {
-    let pools: HashSet<WorkerId> = shared
-        .directory
-        .read()
-        .unwrap()
-        .pools
-        .iter()
-        .copied()
-        .collect();
-    orders(shared)
-        .into_iter()
-        .filter(|o| !pools.contains(&o.worker))
-        .collect()
-}
-
-fn pool_orders_of(shared: &Shared, pool: PoolId) -> PoolOrders {
-    let target = WorkerId(pool.0);
-    let replicate = orders(shared)
-        .into_iter()
-        .filter(|o| o.worker == target)
-        .collect();
-    PoolOrders {
-        epoch: 0,
-        replicate,
-    }
-}
-
 /// Each gateway's view, sent where it changed.
-/// For each working set `replication/workers` names, a copy for each named
-/// worker the directory does not show holding it, from a worker that does.
-/// The worker's own retention decides how long a copy is kept. A pool
-/// keeps it in host memory.
-fn orders(shared: &Shared) -> Vec<ReplicateOrder> {
-    let tables = shared.tables.read().unwrap();
-    if tables.replicas.is_empty() && tables.replicas_default.is_none() {
-        return Vec::new();
-    }
-    let directory = shared.directory.read().unwrap().clone();
-    let peer = |worker: WorkerId| {
-        directory
-            .peers
-            .iter()
-            .find(|(w, _)| *w == worker)
-            .map(|(_, peer)| peer.clone())
-    };
-    let page = |group: &fabric::control::GroupView| {
-        group
-            .sites
-            .iter()
-            .find_map(|w| {
-                directory
-                    .page_tokens
-                    .iter()
-                    .find(|(d, _)| d == w)
-                    .map(|(_, page)| u64::from(*page).max(1))
-            })
-            .unwrap_or(1)
-    };
-    // By (group, worker): the most pages any row covering it wants there.
-    let mut wanted: BTreeMap<(String, WorkerId), usize> = BTreeMap::new();
-    for (key, group) in &directory.groups {
-        let id = hex(key);
-        let mut covers: Vec<(Option<u32>, &Vec<WorkerId>)> = tables
-            .replicas
-            .iter()
-            .filter(|((set, _), _)| *set == id)
-            .map(|((_, tokens), workers)| (*tokens, workers))
-            .collect();
-        if covers.is_empty()
-            && let Some(default) = &tables.replicas_default
-        {
-            covers.push((None, default));
-        }
-        for (tokens, workers) in covers {
-            // A page is covered when its first token is.
-            let pages = tokens.map_or(group.keys.len(), |tokens| {
-                (u64::from(tokens).div_ceil(page(group)) as usize).min(group.keys.len())
-            });
-            for &worker in workers {
-                if pages == 0 || group.sites.contains(&worker) {
-                    continue;
-                }
-                let at = wanted.entry((id.clone(), worker)).or_default();
-                *at = (*at).max(pages);
-            }
-        }
-    }
-    let groups: HashMap<String, &fabric::control::GroupView> = directory
-        .groups
-        .iter()
-        .map(|(key, group)| (hex(key), group))
-        .collect();
-    wanted
-        .into_iter()
-        .filter_map(|((id, worker), pages)| {
-            let group = groups.get(&id)?;
-            let from = group.sites.iter().find_map(|holder| peer(*holder))?;
-            Some(ReplicateOrder {
-                group: id,
-                worker,
-                keys: group.keys[..pages].to_vec(),
-                from,
-                table: tables::REPLICATION_WORKERS.to_string(),
-            })
-        })
-        .collect()
-}
-
 fn publish(shared: &Shared) {
     let gateways: Vec<GatewayId> = shared.views.lock().unwrap().keys().copied().collect();
-    // Workers dial gateways; the lowest-numbered linked one carries each
-    // copy, so it is asked once.
-    let courier = gateways.iter().map(|g| g.0).min();
     for gateway in gateways {
-        let view = decisions_of(shared, gateway, courier == Some(gateway.0));
+        let view = decisions_of(shared, gateway);
         if let Some(tx) = shared.views.lock().unwrap().get(&gateway) {
             tx.send_if_modified(|current| {
                 let epoch = current.epoch;
                 current.epoch = 0;
                 let changed = *current != view;
                 *current = GatewayDecisions {
-                    epoch: if changed { epoch + 1 } else { epoch },
-                    ..view
-                };
-                changed
-            });
-        }
-    }
-
-    let pools: Vec<PoolId> = shared.pool_views.lock().unwrap().keys().copied().collect();
-    for pool in pools {
-        let view = pool_orders_of(shared, pool);
-        if let Some(tx) = shared.pool_views.lock().unwrap().get(&pool) {
-            tx.send_if_modified(|current| {
-                let epoch = current.epoch;
-                current.epoch = 0;
-                let changed = *current != view;
-                *current = PoolOrders {
                     epoch: if changed { epoch + 1 } else { epoch },
                     ..view
                 };
@@ -819,6 +655,7 @@ impl Port {
                 if let Some(live) = self.shared.live.lock().unwrap().get_mut(&gateway) {
                     live.remove(&req);
                 }
+                self.shared.tables.write().unwrap().notes.remove(&id);
                 self.shared.terminated.lock().unwrap().remove(&id).is_some()
             }
             ProcessEvent::SessionProps { id, changes } => {
@@ -839,7 +676,6 @@ impl Port {
     /// The workers and the working sets, as the routing table and the
     /// directory have them now.
     fn state(&mut self, view: &Arc<DirectoryView>, table: &RoutingTable) {
-        *self.shared.directory.write().unwrap() = view.clone();
         let pools: HashSet<WorkerId> = view.pools.iter().copied().collect();
         let page: HashMap<WorkerId, u64> = view
             .page_tokens
@@ -965,8 +801,6 @@ impl Port {
             }
         }
         self.sets = sets;
-        // What replication asks for is what the directory does not show.
-        publish(&self.shared);
     }
 
     /// The rows a round committed.
@@ -1003,19 +837,6 @@ impl Port {
         if let Some(default) = delta.placement_helpers.default {
             tables.helpers_default = default.map(parse);
         }
-        for (id, row) in delta.replication_workers.rows {
-            match row {
-                Some(list) => {
-                    tables.replicas.insert(id, parse(list));
-                }
-                None => {
-                    tables.replicas.remove(&id);
-                }
-            }
-        }
-        if let Some(default) = delta.replication_workers.default {
-            tables.replicas_default = default.map(parse);
-        }
         for (group, row) in delta.share_groups.rows {
             tables.share_version += 1;
             let id = tables.share_version;
@@ -1033,28 +854,19 @@ impl Port {
             let id = tables.share_version;
             tables.share_default = default.map(|tenants| (tenants, id));
         }
-        let to_wire_target = |t: tables::BudgetTarget| BudgetTarget {
-            worker: t.worker,
-            scope: match t.scope {
-                tables::BudgetScope::All => BudgetScope::All,
-                tables::BudgetScope::Shard(s) => BudgetScope::Shard(s),
-                tables::BudgetScope::Node(n) => BudgetScope::Node(n),
-            },
-        };
         let to_wire_directive = |d: tables::BudgetDirective| BudgetDirective {
             device_bytes: d.device_bytes,
             yield_ratio: d.yield_ratio,
             lease_ms: d.lease_ms,
         };
-        for (target, row) in delta.memory_budgets.rows {
+        for (worker, row) in delta.memory_budgets.rows {
             tables.budgets_version += 1;
-            let target = to_wire_target(target);
             match row {
                 Some(directive) => {
-                    tables.budgets.insert(target, to_wire_directive(directive));
+                    tables.budgets.insert(worker, to_wire_directive(directive));
                 }
                 None => {
-                    tables.budgets.remove(&target);
+                    tables.budgets.remove(&worker);
                 }
             }
         }
@@ -1062,11 +874,19 @@ impl Port {
             tables.budgets_version += 1;
             tables.budgets_default = default.map(to_wire_directive);
         }
+        let live = self.shared.live.lock().unwrap();
         for (writer, subject, name, value) in delta.notes {
             tracing::debug!(%writer, subject = %format!("{}/{}", subject.kind(), subject.id()), %name, ?value, "cluster policy note");
             let Subject::Process(id) = subject else {
                 continue;
             };
+            // A round that hears an exit may still note the process: what
+            // was dropped with it does not come back.
+            if !at_gateway(&id).is_some_and(|(gateway, req)| {
+                (live.get(&gateway)).is_some_and(|reqs| reqs.contains(&req))
+            }) {
+                continue;
+            }
             let name = format!("{}note/{writer}/{name}", client::props::CLUSTER_PREFIX);
             let notes = tables.notes.entry(id).or_default();
             match value {
@@ -1078,6 +898,7 @@ impl Port {
                 }
             }
         }
+        drop(live);
         drop(tables);
         let mut terminated = self.shared.terminated.lock().unwrap();
         for (id, reason) in delta.terminate {
@@ -1111,9 +932,8 @@ impl Port {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabric::control::GroupView;
 
-    fn shared(tables: Tables, directory: DirectoryView) -> Shared {
+    fn shared(tables: Tables) -> Shared {
         Shared {
             tables: RwLock::new(tables),
             heard: Mutex::default(),
@@ -1122,8 +942,6 @@ mod tests {
             terminated: Mutex::default(),
             live: Mutex::default(),
             views: Mutex::default(),
-            pool_views: Mutex::default(),
-            directory: RwLock::new(Arc::new(directory)),
         }
     }
 
@@ -1138,7 +956,6 @@ mod tests {
     fn port(policy: &str) -> Port {
         let config = Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-            manual: true,
             deadline_ms: CALL.as_millis() as u64,
             ..Config::default()
         };
@@ -1147,7 +964,7 @@ mod tests {
         Port {
             host,
             config,
-            shared: Arc::new(shared(Tables::default(), DirectoryView::default())),
+            shared: Arc::new(shared(Tables::default())),
             loaded: Vec::new(),
             unheard: Vec::new(),
             workers: HashSet::new(),
@@ -1173,8 +990,8 @@ mod tests {
     }
 
     /// Two gateways number their requests alike: each reads the placement,
-    /// the termination and the arrivals heard of its own request alone, the
-    /// courier alone carries copies, and an exit ends its termination.
+    /// the termination and the arrivals heard of its own request alone, and an
+    /// exit ends its termination.
     #[test]
     fn each_gateway_reads_the_decisions_about_its_own_processes() {
         let (one, two) = (GatewayId(1), GatewayId(2));
@@ -1191,18 +1008,18 @@ mod tests {
         port.enact(delta);
         port.hear(heard);
 
-        let first = decisions_of(&port.shared, one, false);
+        let first = decisions_of(&port.shared, one);
         assert_eq!(first.heard, 1);
         assert_eq!(first.placements.len(), 1);
         assert_eq!(first.placements[0].0, 7);
         assert_eq!(first.placements[0].1.workers, Some(vec![WorkerId(1)]));
         assert!(first.terminated.is_empty());
-        let second = decisions_of(&port.shared, two, false);
+        let second = decisions_of(&port.shared, two);
         assert_eq!(second.heard, 1);
         assert!(second.placements.is_empty());
         assert_eq!(second.terminated, [(7, "not today".to_string())]);
         assert_eq!(
-            decisions_of(&port.shared, GatewayId(3), false).heard,
+            decisions_of(&port.shared, GatewayId(3)).heard,
             0,
             "none of its arrivals"
         );
@@ -1212,25 +1029,39 @@ mod tests {
             outcome: fabric::control::Outcome::Cancelled,
         };
         port.apply(one, exited.clone());
-        assert_eq!(decisions_of(&port.shared, two, false).terminated.len(), 1);
+        assert_eq!(decisions_of(&port.shared, two).terminated.len(), 1);
         port.apply(two, exited);
-        assert!(decisions_of(&port.shared, two, false).terminated.is_empty());
+        assert!(decisions_of(&port.shared, two).terminated.is_empty());
+    }
 
-        *port.shared.directory.write().unwrap() = Arc::new(DirectoryView {
-            groups: vec![(
-                [1; 32],
-                GroupView {
-                    keys: vec![[1; 32]],
-                    sites: vec![WorkerId(1)],
-                    site_tiers: Vec::new(),
-                },
-            )],
-            peers: vec![(WorkerId(1), "w1".into())],
-            ..DirectoryView::default()
-        });
-        port.shared.tables.write().unwrap().replicas_default = Some(vec![WorkerId(2)]);
-        let copies = |courier| decisions_of(&port.shared, two, courier).replicate.len();
-        assert_eq!((copies(true), copies(false)), (1, 0));
+    /// A policy's notes on a process reach its gateway while it runs, and go
+    /// with it: neither its exit nor a note of the round that hears it
+    /// leaves one behind.
+    #[test]
+    fn a_processs_notes_go_with_it() {
+        let gateway = GatewayId(1);
+        let mut port = port("test-route");
+        let noted = |port: &mut Port| {
+            let mut delta = port.host.poll_delta();
+            let note = (
+                "p".to_string(),
+                Subject::Process(pid(gateway, 7)),
+                "why".to_string(),
+                Some(Value::Int(1)),
+            );
+            delta.notes.push(note);
+            port.enact(delta);
+            port.shared.tables.read().unwrap().notes.len()
+        };
+        port.apply(gateway, arrived(7, &[], None));
+        assert_eq!(noted(&mut port), 1);
+        let placed = decisions_of(&port.shared, gateway).placements;
+        assert_eq!(placed[0].1.props.len(), 1);
+
+        let outcome = fabric::control::Outcome::Completed;
+        port.apply(gateway, ProcessEvent::Exited { req: 7, outcome });
+        assert!(port.shared.tables.read().unwrap().notes.is_empty());
+        assert_eq!(noted(&mut port), 0);
     }
 
     /// A process that arrives as the policies start is placed: they know the
@@ -1240,7 +1071,6 @@ mod tests {
     async fn a_process_that_arrives_first_is_placed() {
         let table = RoutingTable {
             epoch: 1,
-            author: None,
             workers: vec![fabric::control::RoutableWorker {
                 id: WorkerId(1),
                 addr: String::new(),
@@ -1278,38 +1108,5 @@ mod tests {
             .load("default", &component("default"))
             .unwrap_err();
         assert!(refused.contains("cannot enact"), "{refused}");
-    }
-
-    #[test]
-    fn replication_asks_each_named_worker_without_a_copy_for_the_pages_its_rows_cover() {
-        let group = GroupView {
-            keys: vec![[1; 32], [2; 32], [3; 32]],
-            sites: vec![WorkerId(0)],
-            site_tiers: Vec::new(),
-        };
-        let id = hex(&[3; 32]);
-        let directory = DirectoryView {
-            groups: vec![([3; 32], group)],
-            peers: vec![(WorkerId(0), "w0".into())],
-            page_tokens: vec![(WorkerId(0), 16)],
-            ..Default::default()
-        };
-        let mut tables = Tables::default();
-        // 17 tokens cover two 16-token pages; all of it covers three; the
-        // worker that holds it is asked nothing.
-        tables.replicas.insert(
-            (id.clone(), Some(17)),
-            vec![WorkerId(0), WorkerId(1), WorkerId(9)],
-        );
-        tables
-            .replicas
-            .insert((id.clone(), None), vec![WorkerId(9)]);
-        let mut orders = orders(&shared(tables, directory));
-        orders.sort_by_key(|o| o.worker.0);
-        let asked: Vec<(u64, usize, &str)> = orders
-            .iter()
-            .map(|o| (o.worker.0, o.keys.len(), o.from.as_str()))
-            .collect();
-        assert_eq!(asked, [(1, 2, "w0"), (9, 3, "w0")]);
     }
 }

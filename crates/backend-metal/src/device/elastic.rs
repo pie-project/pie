@@ -22,8 +22,8 @@
 //! * [`CHUNK`] (16 MiB) is the placement heap: the granularity physical
 //!   memory is *acquired* at. Mapping a tile needs a heap to take it from,
 //!   and a heap per tile would be tens of thousands of heaps.
-//! * [`PAGE`] (2 MiB) is neither. It is the unit the budget is *reported* in,
-//!   shared with the CUDA engine so the two agree on what a number means.
+//! * [`PAGE`] (2 MiB) is neither. It is the step growth is rounded to, the
+//!   granularity the CUDA engine commits at.
 //!
 //! Confusing the first two is the bug this layout is arranged to prevent: the
 //! chunk is what gets allocated and freed, the tile is what gets mapped and
@@ -76,8 +76,7 @@ use objc2_metal::{
 #[cfg(target_vendor = "apple")]
 use super::sparse::Sparse;
 #[cfg(target_vendor = "apple")]
-use crate::error::Fault;
-use crate::error::Result;
+use crate::error::{Fault, Result};
 
 /// The sparse page size: the granularity Metal maps at.
 ///
@@ -102,23 +101,12 @@ pub const TILE: u64 = 256 * 1024;
 /// much of itself is mapped because the last one is usually part-used.
 pub const CHUNK: u64 = 16 * 1024 * 1024;
 
-/// The unit budgets are *reported* in, and the step growth is rounded to.
+/// The step growth is rounded to.
 ///
-/// Not a tile and not a chunk. It exists so that this engine and the CUDA
-/// one quote the same number for the same thing; CUDA commits at this
-/// granularity, and rounding growth up to it here keeps a decode that adds
-/// one kv page per layer from issuing one remap per layer per step.
+/// Not a tile and not a chunk: the granularity CUDA commits at. Rounding
+/// growth up to it keeps a decode that adds one kv page per layer from
+/// issuing one remap per layer per step.
 pub const PAGE: u64 = 2 * 1024 * 1024;
-
-/// How many [`PAGE`]s `bytes` occupies.
-///
-/// Zero bytes is zero pages -- not one -- because this feeds a report of how
-/// much is in use, and an empty pool that reports a page in use is a pool
-/// nobody can prove they released.
-#[must_use]
-pub const fn pages_for_bytes(bytes: u64) -> u64 {
-    bytes.div_ceil(PAGE)
-}
 
 /// Round up to a whole number of [`TILE`]s, saturating.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -141,76 +129,11 @@ pub const fn pages_up(bytes: u64) -> u64 {
     }
 }
 
-/// How far back from `end` a span can reach and stay in one chunk.
-///
-/// The last byte is at `end - 1`; whichever chunk that lands in, the span can
-/// run back to that chunk's start. Callers only reach this with `end > 0`,
-/// because a piece of no bytes is one the walk never asks for.
-const fn tail_in_chunk(end: u64, chunk: u64) -> u64 {
-    (end - 1) % chunk + 1
-}
-
 /// How many of the `want` bytes at `offset` lie before the next chunk seam.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 const fn head_in_chunk(offset: u64, want: u64, chunk: u64) -> u64 {
     let to_seam = chunk - offset % chunk;
     if want < to_seam { want } else { to_seam }
-}
-
-/// Cut a move into pieces that each lie inside one chunk on both sides, and
-/// hand them to `piece` in an order that does not smear an overlap.
-///
-/// # Why the order matters
-///
-/// A single `memmove` may overlap because it reads all of the source before
-/// any of the destination exists to conflict with -- it decides internally
-/// which direction to run. Cutting the move into pieces takes that decision
-/// away from it: piece 1 has already landed by the time piece 2 reads, so a
-/// forward walk with `dst > src` overwrites bytes that later pieces still
-/// have to read, and copies the first piece over and over down the span. So
-/// the walk runs front-to-back when the destination is below the source and
-/// back-to-front when it is above -- the same rule, applied one level up.
-///
-/// Pieces are cut at whichever side's seam comes first: the two spans sit at
-/// different offsets, so their chunk boundaries do not line up and either can
-/// be the one that ends the piece.
-///
-/// # Errors
-///
-/// Whatever `piece` returns, at the first piece that returns one. Pieces
-/// already handed over have already happened.
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-fn walk_move(
-    dst: u64,
-    src: u64,
-    bytes: u64,
-    chunk: u64,
-    mut piece: impl FnMut(u64, u64, u64) -> Result<()>,
-) -> Result<()> {
-    if bytes == 0 || dst == src {
-        return Ok(());
-    }
-    let mut done = 0;
-    while done < bytes {
-        let left = bytes - done;
-        let (d, s, take) = if dst < src {
-            let (d, s) = (dst + done, src + done);
-            (
-                d,
-                s,
-                head_in_chunk(d, left, chunk).min(head_in_chunk(s, left, chunk)),
-            )
-        } else {
-            let (d_end, s_end) = (dst + left, src + left);
-            let take = left
-                .min(tail_in_chunk(d_end, chunk))
-                .min(tail_in_chunk(s_end, chunk));
-            (d_end - take, s_end - take, take)
-        };
-        piece(d, s, take)?;
-        done += take;
-    }
-    Ok(())
 }
 
 /// A `u64` byte count as a `usize`, saturating.
@@ -478,7 +401,7 @@ pub struct Elastic {
     /// where there is none. The bottom grows and shrinks below it.
     top_from: u64,
     /// The top's heaps, one a [`CHUNK`] from `top_from`: mapped from some
-    /// slot to the last, growing down ([`Elastic::map_top`]) and giving back
+    /// slot to the last, growing down ([`Elastic::map_ranges`]) and giving back
     /// from the lowest ([`Elastic::unmap_top`]).
     top: Vec<Option<Chunk>>,
     /// The top's lowest heaps the bottom holds ([`Elastic::hold_low`]):
@@ -501,12 +424,6 @@ pub struct Elastic {
 
 #[cfg(target_vendor = "apple")]
 impl Elastic {
-    /// The buffer's address, which does not change.
-    #[must_use]
-    pub fn gpu_address(&self) -> u64 {
-        self.buffer.gpuAddress()
-    }
-
     /// What the caller asked for. Not the rounded virtual size.
     #[must_use]
     pub const fn len(&self) -> u64 {
@@ -616,7 +533,7 @@ impl Elastic {
 
     /// Sets `[from, end)` apart as the top: the bottom grows and shrinks
     /// below it ([`map_all`], [`shrink_all`] stop at `from`), and its heaps
-    /// are mapped and given back from the end down ([`Elastic::map_top`],
+    /// are mapped and given back from the end down ([`Elastic::map_ranges`],
     /// [`Elastic::unmap_top`]). `from` is a whole [`CHUNK`] at or above what
     /// the bottom maps; a buffer has one top. Nothing is mapped yet: a
     /// mapped placement heap is resident whether or not a kernel touches it.
@@ -647,25 +564,6 @@ impl Elastic {
         self.top = (0..slots).map(|_| None).collect();
         self.top_from = from;
         Ok(())
-    }
-
-    /// Maps the top from `at` (down to its heap seam) to the end, charged
-    /// to the arena like any growth; what is mapped already stands.
-    ///
-    /// # Errors
-    ///
-    /// [`Fault::Ceiling`] past the arena's headroom or outside the top;
-    /// [`Fault::Device`] when a heap or the mapping queue refuses.
-    pub fn map_top(&mut self, at: u64) -> Result<()> {
-        if at < self.top_from || self.top.is_empty() {
-            return Err(Fault::Ceiling {
-                what: "bytes of an elastic buffer's top",
-                need: self.virtual_bytes - at.min(self.virtual_bytes),
-                have: self.virtual_bytes - self.top_from.min(self.virtual_bytes),
-            });
-        }
-        let first = usize_of((at - self.top_from) / CHUNK).min(self.top.len());
-        self.map_slots(first, self.top.len())
     }
 
     /// Frees the spare heaps whose unmap has landed, out of the residency
@@ -700,7 +598,8 @@ impl Elastic {
     ///
     /// # Errors
     ///
-    /// As [`Elastic::map_top`].
+    /// [`Fault::Ceiling`] past the arena's headroom; [`Fault::Device`] when a
+    /// heap or the mapping queue refuses.
     pub fn map_ranges(&mut self, ranges: &[(u64, u64)]) -> Result<bool> {
         if self.top.is_empty() {
             return Ok(false);
@@ -883,7 +782,7 @@ impl Elastic {
     ///
     /// # Errors
     ///
-    /// As [`Elastic::map_top`] when a heap is refused.
+    /// As [`Elastic::map_ranges`] when a heap is refused.
     ///
     /// # Safety
     ///
@@ -1129,22 +1028,6 @@ impl Elastic {
         Ok(())
     }
 
-    /// Test builds (`test-slot-fill`): `bytes` from `offset` set to 0xFF (NaN in
-    /// every float width), so a kernel that reads a cell nothing wrote fails the test
-    /// that reads it rather than finding a zero.
-    ///
-    /// # Safety
-    ///
-    /// As [`zero`](Self::zero).
-    #[cfg(feature = "test-slot-fill")]
-    pub unsafe fn poison(&self, offset: u64, bytes: u64) -> Result<()> {
-        self.walk_spans(offset, bytes, |span, _, take| {
-            // SAFETY: `host_span` returned `take` writable bytes there.
-            unsafe { std::ptr::write_bytes(span.as_ptr(), 0xff, usize_of(take)) };
-            Ok(())
-        })
-    }
-
     /// Copy the mapped bytes at `offset` into `into`.
     ///
     /// # Errors
@@ -1177,35 +1060,6 @@ impl Elastic {
             // SAFETY: `host_span` returned `take` writable bytes there, and
             // `from` is a distinct host allocation of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), span.as_ptr(), from.len()) };
-            Ok(())
-        })
-    }
-
-    /// Move `bytes` from `src` to `dst` within this buffer.
-    ///
-    /// A memmove, and the overlap is not hypothetical: a KV compaction slides
-    /// live rows toward the front of the pool, so source and destination
-    /// share bytes by construction. See `walk_move` for why that makes the
-    /// order of the pieces load-bearing.
-    ///
-    /// # Errors
-    ///
-    /// As [`host_span`](Self::host_span), for the first piece on either side
-    /// that is not mapped. Partial: what was moved before the refusal stays
-    /// moved.
-    ///
-    /// # Safety
-    ///
-    /// As [`zero`](Self::zero).
-    pub unsafe fn copy_within(&self, dst: u64, src: u64, bytes: u64) -> Result<()> {
-        walk_move(dst, src, bytes, CHUNK, |d, s, take| {
-            let to = self.host_span(d, take)?;
-            let from = self.host_span(s, take)?;
-            // SAFETY: both spans are `take` mapped bytes. They may point into
-            // the same heap and may overlap, which `copy` (memmove) permits,
-            // and `walk_move` orders the pieces so that one is never written
-            // over bytes a later one still has to read.
-            unsafe { std::ptr::copy(from.as_ptr(), to.as_ptr(), usize_of(take)) };
             Ok(())
         })
     }
@@ -1359,19 +1213,6 @@ impl std::fmt::Debug for Elastic {
     }
 }
 
-thread_local! {
-    /// Heaps [`place_chunk`] made on this thread: what a test reads to see
-    /// that a walk of the backed top made none (per thread, so tests beside
-    /// it count their own).
-    static HEAPS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Heaps made so far on this thread.
-#[must_use]
-pub fn heaps_made() -> u64 {
-    HEAPS_MADE.with(std::cell::Cell::get)
-}
-
 #[cfg(all(test, target_vendor = "apple"))]
 thread_local! {
     /// The bytes [`Elastic::zero`] cleared on the host, on this thread.
@@ -1436,7 +1277,6 @@ fn place_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
     descriptor.setMaxCompatiblePlacementSparsePageSize(MTLSparsePageSize::Size256);
 
     crate::diag::made("placement heap", bytes);
-    HEAPS_MADE.with(|made| made.set(made.get() + 1));
     let heap = sparse
         .device()
         .newHeapWithDescriptor(&descriptor)
@@ -1864,14 +1704,9 @@ mod tests {
     #[test]
     fn elastic_every_case() {
         a_length_is_rounded_up_to_a_whole_tile_because_down_would_fault();
-        pages_are_the_reporting_unit_and_an_empty_pool_reports_none();
         the_three_sizes_are_distinct_and_nest();
         headroom_counts_what_is_promised_and_not_only_what_is_mapped();
         headroom_saturates_rather_than_wrapping_when_over_committed();
-        a_move_inside_one_chunk_is_handed_over_whole();
-        a_move_is_cut_at_whichever_side_reaches_a_seam_first();
-        an_overlapping_move_slides_rather_than_smearing_across_a_seam();
-        a_move_onto_itself_touches_nothing();
     }
 
     fn a_length_is_rounded_up_to_a_whole_tile_because_down_would_fault() {
@@ -1881,13 +1716,6 @@ mod tests {
         assert_eq!(tiles_up(TILE + 1), 2 * TILE);
         assert_eq!(pages_up(1), PAGE);
         assert_eq!(pages_up(PAGE + 1), 2 * PAGE);
-    }
-
-    fn pages_are_the_reporting_unit_and_an_empty_pool_reports_none() {
-        assert_eq!(pages_for_bytes(0), 0, "an empty pool must report nothing");
-        assert_eq!(pages_for_bytes(1), 1);
-        assert_eq!(pages_for_bytes(PAGE), 1);
-        assert_eq!(pages_for_bytes(PAGE + 1), 2);
     }
 
     fn the_three_sizes_are_distinct_and_nest() {
@@ -1929,103 +1757,6 @@ mod tests {
             b.headroom(),
             0,
             "an over-committed arena must report no room, not four exabytes"
-        );
-    }
-
-    /// Run a move over a plain byte array the way [`Elastic::copy_within`]
-    /// runs it over heaps: cut into per-chunk pieces, applied in the order
-    /// [`walk_move`] hands them over.
-    ///
-    /// A tiny `chunk` is what makes this testable at all. The real one is 256
-    /// MiB, so a move that crosses one is a quarter-gigabyte allocation --
-    /// which is why the seam-crossing case had no test before the walk was
-    /// separable from the heaps it walks.
-    fn moved(bytes: &[u8], dst: u64, src: u64, len: u64, chunk: u64) -> Vec<u8> {
-        let mut out = bytes.to_vec();
-        walk_move(dst, src, len, chunk, |d, s, take| {
-            let (d, s, take) = (usize_of(d), usize_of(s), usize_of(take));
-            out.copy_within(s..s + take, d);
-            Ok(())
-        })
-        .expect("the walk itself refuses nothing");
-        out
-    }
-
-    fn a_move_inside_one_chunk_is_handed_over_whole() {
-        let mut pieces = Vec::new();
-        walk_move(0, 64, 32, 256, |d, s, take| {
-            pieces.push((d, s, take));
-            Ok(())
-        })
-        .expect("walk");
-        assert_eq!(
-            pieces,
-            vec![(0, 64, 32)],
-            "cutting a move that no seam crosses costs host_span calls and \
-             buys nothing"
-        );
-    }
-
-    fn a_move_is_cut_at_whichever_side_reaches_a_seam_first() {
-        let mut pieces = Vec::new();
-        // Destination seam at 256 (56 bytes in), source seam at 512 (12 in).
-        walk_move(200, 500, 100, 256, |d, s, take| {
-            pieces.push((d, s, take));
-            Ok(())
-        })
-        .expect("walk");
-        assert_eq!(
-            pieces,
-            vec![(200, 500, 12), (212, 512, 44), (256, 556, 44)],
-            "the source's seam at 512 ends the first piece and the \
-             destination's at 256 ends the second -- whichever side reaches \
-             one first. Cutting on only one side would hand the other a span \
-             that crosses two heaps, and host_span would refuse it"
-        );
-        assert_eq!(
-            pieces.iter().map(|p| p.2).sum::<u64>(),
-            100,
-            "the pieces must add up to the move"
-        );
-    }
-
-    fn an_overlapping_move_slides_rather_than_smearing_across_a_seam() {
-        // The KV compaction's shape: live rows sliding toward the front of
-        // the pool, far enough to cross a chunk seam.
-        let source: Vec<u8> = (0..=255u8).collect();
-        let chunk = 64;
-        // Every case must genuinely overlap. A distance equal to the length
-        // is a move that merely touches, and it lands correctly whichever
-        // way the walk runs -- which is how the first draft of this test
-        // passed against a deliberately forward-only walk.
-        for (dst, src, len) in [(10u64, 100u64, 150u64), (100, 10, 150), (60, 62, 130)] {
-            assert!(
-                dst.abs_diff(src) < len,
-                "a {len}-byte move between {src} and {dst} does not overlap, \
-                 so it cannot tell the two walk directions apart"
-            );
-            let mut want = source.clone();
-            want.copy_within(usize_of(src)..usize_of(src + len), usize_of(dst));
-            assert_eq!(
-                moved(&source, dst, src, len, chunk),
-                want,
-                "a {len}-byte move from {src} to {dst} across {chunk}-byte \
-                 chunks must land where one memmove would; a walk that runs \
-                 the wrong way copies its first piece down the whole span"
-            );
-        }
-    }
-
-    fn a_move_onto_itself_touches_nothing() {
-        let mut pieces = 0;
-        walk_move(48, 48, 16, 64, |_, _, _| {
-            pieces += 1;
-            Ok(())
-        })
-        .expect("walk");
-        assert_eq!(
-            pieces, 0,
-            "a move to where the bytes already are is not a move"
         );
     }
 }

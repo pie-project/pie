@@ -23,8 +23,7 @@
 //! The group's state lies first in the instance's one place
 //! (`InstanceBinding::scratch`, `GuestState::resident`, [`Resident`]), its
 //! heaps past it: live from the bind to the close, cleared once at the
-//! bind, copied by the runtime with the place wherever a park moves the
-//! instance. It names pool pages only, never a physical page, so a restored
+//! bind. It names pool pages only, never a physical page, so a restored
 //! search continues as it was.
 
 use crate::kernels_slang::runtime::beam as kb;
@@ -104,13 +103,6 @@ impl<B: GpuApi> Resident<B> {
     /// Points the state at where its slots sit now (an evacuation).
     pub fn rebind(&mut self, pools: &Pools<B>) -> Result<()> {
         self.placed.rebind(pools)
-    }
-
-    /// Moves the state to the head of `place`, the room the runtime copied
-    /// the instance's place into at an unpark: nothing is cleared.
-    pub fn retarget(&mut self, pools: &Pools<B>, place: &ScratchPlace) -> Result<()> {
-        one_span(place, "rebind")?;
-        self.placed.retarget(pools, place)
     }
 
     /// The state's first word in the pool, as a kernel addresses it: its

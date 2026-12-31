@@ -226,17 +226,25 @@ impl NixlBackend {
         let (kind, device) = segment(domain)?;
         let g = self.inner.lock().unwrap();
         let mut dl: nixl_capi_reg_dlist_t = ptr::null_mut();
+        // SAFETY: `dl` is a live out-parameter.
         let st = unsafe { nixl_capi_create_reg_dlist(kind, &mut dl) };
         if st != OK {
             return Err(err("create_reg_dlist(raw)", st));
         }
+        // SAFETY: `dl` was just created; the descriptor carries no metadata
+        // (null, 0), and its range is plain data here.
         let st =
             unsafe { nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0) };
         if st != OK {
+            // SAFETY: `dl` is live and destroyed once, here.
             unsafe { nixl_capi_destroy_reg_dlist(dl) };
             return Err(err("reg_dlist_add_desc(raw)", st));
         }
+        // SAFETY: `g.agent` is live and used under its lock, and `dl` was just
+        // built; the caller keeps the range allocated and in place while it is
+        // registered.
         let st = unsafe { nixl_capi_register_mem(g.agent, dl, ptr::null_mut()) };
+        // SAFETY: registering copied the list; `dl` is destroyed once.
         unsafe { nixl_capi_destroy_reg_dlist(dl) };
         if st != OK {
             return Err(err("register_mem(raw)", st));
@@ -269,17 +277,25 @@ impl NixlBackend {
         let (kind, device) = segment(domain)?;
         let g = self.inner.lock().unwrap();
         let mut dl: nixl_capi_reg_dlist_t = ptr::null_mut();
+        // SAFETY: `dl` is a live out-parameter.
         let st = unsafe { nixl_capi_create_reg_dlist(kind, &mut dl) };
         if st != OK {
             return Err(err("create_reg_dlist(dereg)", st));
         }
+        // SAFETY: `dl` was just created; the descriptor carries no metadata
+        // (null, 0), and its range is plain data here.
         let st =
             unsafe { nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0) };
         if st != OK {
+            // SAFETY: `dl` is live and destroyed once, here.
             unsafe { nixl_capi_destroy_reg_dlist(dl) };
             return Err(err("reg_dlist_add_desc(dereg)", st));
         }
+        // SAFETY: `g.agent` is live and used under its lock, and `dl` was just
+        // built; the caller vouches that the range is registered and that no
+        // transfer touches it.
         let st = unsafe { nixl_capi_deregister_mem(g.agent, dl, ptr::null_mut()) };
+        // SAFETY: `dl` is used no more; it is destroyed once.
         unsafe { nixl_capi_destroy_reg_dlist(dl) };
         if st != OK {
             return Err(err("deregister_mem(raw)", st));
@@ -291,6 +307,8 @@ impl NixlBackend {
     pub fn load_remote_agent_md(&self, metadata: &[u8]) -> Result<CString> {
         let g = self.inner.lock().unwrap();
         let mut rname: *mut c_char = ptr::null_mut();
+        // SAFETY: `g.agent` is live and used under its lock; the metadata is
+        // `metadata.len()` readable bytes; `rname` is a live out-parameter.
         let st = unsafe {
             nixl_capi_load_remote_md(
                 g.agent,
@@ -302,6 +320,8 @@ impl NixlBackend {
         if st != OK {
             return Err(err("load_remote_md(raw)", st));
         }
+        // SAFETY: on success NIXL hands back the peer's agent name as a
+        // NUL-terminated string, which is copied here.
         Ok(unsafe { CStr::from_ptr(rname) }.to_owned())
     }
 
@@ -332,24 +352,33 @@ impl NixlBackend {
         let g = self.inner.lock().unwrap();
 
         let mut local_dl: nixl_capi_xfer_dlist_t = ptr::null_mut();
+        // SAFETY: `local_dl` is a live out-parameter.
         let st = unsafe { nixl_capi_create_xfer_dlist(lkind, &mut local_dl) };
         if st != OK {
             return Err(err("create_xfer_dlist(raw local)", st));
         }
+        // SAFETY: `local_dl` was just created; a descriptor is plain data until
+        // a request is built from the list.
         let st = unsafe { nixl_capi_xfer_dlist_add_desc(local_dl, local_addr, len, ldev) };
         if st != OK {
+            // SAFETY: `local_dl` was created above and is destroyed once, here.
             unsafe { nixl_capi_destroy_xfer_dlist(local_dl) };
             return Err(err("xfer_dlist_add_desc(raw local)", st));
         }
 
         let mut remote_dl: nixl_capi_xfer_dlist_t = ptr::null_mut();
+        // SAFETY: `remote_dl` is a live out-parameter.
         let st = unsafe { nixl_capi_create_xfer_dlist(rkind, &mut remote_dl) };
         if st != OK {
+            // SAFETY: `local_dl` was created above and is destroyed once, here.
             unsafe { nixl_capi_destroy_xfer_dlist(local_dl) };
             return Err(err("create_xfer_dlist(raw remote)", st));
         }
+        // SAFETY: `remote_dl` was just created; a descriptor is plain data until
+        // a request is built from the list.
         let st = unsafe { nixl_capi_xfer_dlist_add_desc(remote_dl, remote_addr, len, rdev) };
         if st != OK {
+            // SAFETY: both were created above and are destroyed once, here.
             unsafe {
                 nixl_capi_destroy_xfer_dlist(local_dl);
                 nixl_capi_destroy_xfer_dlist(remote_dl);
@@ -358,6 +387,10 @@ impl NixlBackend {
         }
 
         let mut req: nixl_capi_xfer_req_t = ptr::null_mut();
+        // SAFETY: `g.agent` is live and used under its lock; both lists were
+        // just built, and the caller vouches that each side registered the range
+        // it names; `remote_agent` is NUL-terminated; `req` is a live
+        // out-parameter.
         let st = unsafe {
             nixl_capi_create_xfer_req(
                 g.agent,
@@ -369,6 +402,7 @@ impl NixlBackend {
                 ptr::null_mut(),
             )
         };
+        // SAFETY: the request copied the lists; each is destroyed once, here.
         unsafe {
             nixl_capi_destroy_xfer_dlist(local_dl);
             nixl_capi_destroy_xfer_dlist(remote_dl);
@@ -377,8 +411,12 @@ impl NixlBackend {
             return Err(err("create_xfer_req(raw)", st));
         }
 
+        // SAFETY: `req` was just created on `g.agent`; no notification is sent;
+        // the caller keeps both ranges alive until this returns.
         let st = unsafe { nixl_capi_post_xfer_req(g.agent, req, ptr::null_mut()) };
         if st != OK && st != INPROG {
+            // SAFETY: `req` failed to post, so nothing is in flight; it is
+            // released and destroyed once.
             unsafe {
                 nixl_capi_release_xfer_req(g.agent, req);
                 nixl_capi_destroy_xfer_req(req);
@@ -387,12 +425,15 @@ impl NixlBackend {
         }
 
         let final_st = loop {
+            // SAFETY: `req` is live and posted on `g.agent`.
             let st = unsafe { nixl_capi_get_xfer_status(g.agent, req) };
             if st != INPROG {
                 break st;
             }
             std::thread::yield_now();
         };
+        // SAFETY: `req`'s status is final, so nothing is in flight; it is
+        // released and destroyed once.
         unsafe {
             nixl_capi_release_xfer_req(g.agent, req);
             nixl_capi_destroy_xfer_req(req);
@@ -463,7 +504,8 @@ impl crate::reshard::RdmaByteMover for NixlByteMover {
             return Ok(());
         }
         let peer = self.peer_agent(remote_metadata)?;
-        // SAFETY: `local_bytes` stays live and unmoved for the duration of this blocking xfer.
+        // SAFETY: `local_bytes` is borrowed for this whole call, so it stays
+        // where it is, and it is deregistered below before the call returns.
         unsafe {
             self.backend
                 .register_raw_region(
@@ -473,6 +515,9 @@ impl crate::reshard::RdmaByteMover for NixlByteMover {
                 )
                 .map_err(|e| e.to_string())?;
         }
+        // SAFETY: the local range was registered above and is only read; the
+        // remote one is what the pool reserved in the memory it registered, and
+        // NIXL checks it against the metadata the pool sent.
         let res = unsafe {
             self.backend
                 .raw_xfer_blocking(
@@ -486,6 +531,7 @@ impl crate::reshard::RdmaByteMover for NixlByteMover {
                 )
                 .map_err(|e| e.to_string())
         };
+        // SAFETY: registered above, and the blocking transfer is over.
         let _ = unsafe {
             self.backend.deregister_raw_region(
                 local_bytes.as_ptr(),
@@ -506,6 +552,8 @@ impl crate::reshard::RdmaByteMover for NixlByteMover {
             return Ok(());
         }
         let peer = self.peer_agent(remote_metadata)?;
+        // SAFETY: `local_dst` is borrowed for this whole call, so it stays where
+        // it is, and it is deregistered below before the call returns.
         unsafe {
             self.backend
                 .register_raw_region(
@@ -515,6 +563,9 @@ impl crate::reshard::RdmaByteMover for NixlByteMover {
                 )
                 .map_err(|e| e.to_string())?;
         }
+        // SAFETY: the local range was registered above and is borrowed mutably;
+        // the remote one is what the pool leased in the memory it registered, and
+        // NIXL checks it against the metadata the pool sent.
         let res = unsafe {
             self.backend
                 .raw_xfer_blocking(
@@ -528,6 +579,7 @@ impl crate::reshard::RdmaByteMover for NixlByteMover {
                 )
                 .map_err(|e| e.to_string())
         };
+        // SAFETY: registered above, and the blocking transfer is over.
         let _ = unsafe {
             self.backend.deregister_raw_region(
                 local_dst.as_ptr(),

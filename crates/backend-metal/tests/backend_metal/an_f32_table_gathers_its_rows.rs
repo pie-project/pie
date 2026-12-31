@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `gather.embed` over an f32 table: each id lands its row's own bits (one
 //! past the table row 0's), and side by side an id past it lands zeros.
 
@@ -10,11 +8,10 @@ use poem_ir::Dtype;
 
 #[test]
 fn an_f32_table_gathers_its_rows() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     let (vocab, width) = (7usize, 5usize);
     // Values no bf16 holds.

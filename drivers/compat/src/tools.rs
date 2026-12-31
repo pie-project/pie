@@ -4,4 +4,5 @@
 //! that name its arguments ([`xml`]). JSON calls read by [`inferlet::demux`].
 
 pub mod pythonic;
+pub mod schema;
 pub mod xml;

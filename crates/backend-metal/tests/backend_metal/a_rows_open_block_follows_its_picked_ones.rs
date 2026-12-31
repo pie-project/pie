@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! A row's picked blocks read back as their tokens, then its own open
 //! block's, with no gap between (`index_pool_tokens`): a reader stops at the
 //! first -1.
@@ -15,11 +14,10 @@ const WIDTH: usize = KEEP * RATIO + RATIO - 1;
 
 #[test]
 fn a_rows_open_block_follows_its_picked_ones() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     // Each row's position, the blocks picked for it, and the tokens it reads.
     let rows: [(i32, &[i32], &[i32]); 4] = [
         (0, &[], &[0]),

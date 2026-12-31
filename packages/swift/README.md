@@ -38,3 +38,6 @@ await server.shutdown()
 
 `PieClient.connect(to:)` connects to a remote server instead. `routes` mounts
 the HTTP APIs ([drivers](../../drivers/README.md)).
+
+Inferlets run without a network here: a request one sends fails, with an error
+that does not give this as the reason.

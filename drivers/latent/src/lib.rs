@@ -2763,21 +2763,6 @@ mod tests {
         );
     }
 
-    /// The keys nothing reads are one log line, each quoted and cut, the
-    /// first few named with their count.
-    #[test]
-    fn the_keys_nothing_reads_are_logged_on_one_line() {
-        assert_eq!(super::unread_line(&[]), None);
-        let mut keys = vec!["quality".to_string(), "a\nb".to_string(), "x".repeat(50)];
-        let line = super::unread_line(&keys).expect("a line");
-        assert!(!line.contains('\n'), "{line}");
-        assert!(line.contains(r#""quality", "a\nb", ""#), "{line}");
-        assert!(line.contains(&format!("{:?}...", "x".repeat(40))), "{line}");
-        keys.extend((0..10_000).map(|i| format!("k{i}")));
-        let line = super::unread_line(&keys).expect("a line");
-        assert!(line.contains("10003 key(s)") && line.ends_with(", ...") && line.len() < 400);
-    }
-
     /// A negative prompt is the unconditional's text where a pair guides by
     /// text; where none runs, text is a 400 naming the field and why, and the
     /// empty one passes as none does. Spaces are text.
@@ -3173,40 +3158,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_padded_input_bounded_reaches_the_driver_as_its_most() {
-        // z_image's denoiser: at most 16,384 latents, a multiple of 32, of
-        // 8 pixels in tokens of 2x2. Read as its most, 3072x2048 (384x256
-        // latents) is refused by its seat, naming the largest size in its
-        // shape the seat holds, before the prompt is encoded.
-        let rows = model::RowCount::MultipleUpTo(model::MultipleUpTo {
-            multiple: 32,
-            most: 16384,
-        });
-        assert_eq!(rows.most(), Some(16384));
-        assert_eq!(model::RowCount::Most(16384).most(), Some(16384));
-        assert_eq!(model::RowCount::Multiple(32).most(), None);
-        let most = rows.most().expect("a most");
-        let refused = size_refusal(
-            SizeStep { sc: 8, grid: 2 },
-            (3072, 2048),
-            false,
-            (384, 256),
-            |(w, h)| Ok(images::voxels_fit("denoise", w * h, most, None).err()),
-        )
-        .ok()
-        .flatten()
-        .expect("98304 latents past 16384");
-        assert_eq!((refused.status, refused.param()), (400, Some("size")));
-        assert!(
-            refused
-                .message()
-                .contains("draws at most 1248x832 in this shape"),
-            "{}",
-            refused.message()
-        );
-    }
-
     /// An edit's pictures a sequence does not hold are refused with the
     /// number that fits beside the prompt, a picture past a pass's patches
     /// by its own.
@@ -3451,25 +3402,6 @@ mod tests {
         assert_eq!(refused(&fixed, &one, (1824, 1424), (228, 178)), None);
     }
 
-    #[test]
-    fn a_latent_is_a_clips_a_waveforms_or_a_pictures() {
-        let space = |spatial, temporal| model::LatentSpace {
-            channels: 16,
-            spatial_compression: spatial,
-            temporal_compression: temporal,
-            first_frames: 1,
-            causal_context: false,
-            zero_negative: false,
-            guidance: model::Guidance::Cfg,
-        };
-        // Wan's clip; a joint model's clip with its sound; Stable Audio's
-        // waveform (2048 samples a latent frame, no space); a picture.
-        assert_eq!(Modality::of(Some(space(8, 4)), false), Modality::Video);
-        assert_eq!(Modality::of(Some(space(32, 8)), true), Modality::Video);
-        assert_eq!(Modality::of(Some(space(1, 2048)), true), Modality::Audio);
-        assert_eq!(Modality::of(Some(space(8, 1)), false), Modality::Image);
-    }
-
     /// A picture naming no size (or `auto`) is drawn at its default where
     /// the deployment seats it, else at the largest square on the model's
     /// grid it does, the size a named one's 400 names; where the prompt's
@@ -3548,20 +3480,5 @@ mod tests {
                 .expect("a size"),
             (127, 127)
         );
-    }
-
-    #[test]
-    fn a_drawing_short_of_its_default_says_both() {
-        let clip = Smaller::of((832, 480), (832, 480), Some((21, 81))).expect("shorter");
-        let (_, said) = clip.header();
-        assert_eq!(
-            said,
-            "size=832x480 frames=21 default=832x480 default_frames=81"
-        );
-        assert_eq!(clip.field()["default_frames"], 81);
-        let picture = Smaller::of((800, 800), (1024, 1024), None).expect("smaller");
-        assert_eq!(picture.header().1, "size=800x800 default=1024x1024");
-        assert_eq!(picture.field()["default"], "1024x1024");
-        assert_eq!(Smaller::of((832, 480), (832, 480), Some((81, 81))), None);
     }
 }

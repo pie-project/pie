@@ -92,8 +92,8 @@ fn buffered_pool(records: u32) -> usize {
     )
 }
 
-/// A model of one shared pool of eight chunks, one of them reserved and one
-/// its rung's, whose `shapes` are each a kind, its slots a chunk, and a role.
+/// A model of one shared pool of seven chunks, one of them reserved, whose
+/// `shapes` are each a kind, its slots a chunk, and a role.
 fn pool_of(
     record_bytes: u64,
     shapes: &[(engine::chunk::SlotKind, u32, engine::chunk::SlotRole)],
@@ -113,11 +113,11 @@ fn pool_of(
     };
     let facts = ChunkFacts {
         chunk_bytes: 1 << 20,
-        total_chunks: 8,
-        segment_chunks: 2,
+        total_chunks: 7,
+        segment_chunks: 7,
         segments: SegmentFacts {
-            committed: 4,
-            max: 4,
+            committed: 1,
+            max: 1,
             growth: Growth::Fixed,
         },
         reserved: vec![ReservedRun {
@@ -126,20 +126,19 @@ fn pool_of(
             chunks: 1,
         }],
         shapes: shapes.iter().enumerate().map(shape).collect(),
-        act_chunks: vec![(16, 1)],
+        act_chunks: vec![(16, 0)],
         act_replay: vec![crate::store::shared::rows_only(16)],
         record_bytes,
         ..ChunkFacts::default()
     };
     facts.validate().unwrap();
-    let pool = crate::store::shared::SharedPool::new(&facts, 256).unwrap();
+    let pool = crate::store::shared::SharedPool::new(&facts).unwrap();
     crate::store::registry::register_model_with_chunks(
         16,
         &[crate::store::registry::EngineStores {
             pools: crate::store::chunks::StorePools::of(&facts).unwrap(),
             max_context: 256,
             shared: Some(Arc::new(std::sync::Mutex::new(pool))),
-            tiers: crate::store::shared::Tiers::of(&facts).unwrap(),
         }],
     )
 }
@@ -174,7 +173,7 @@ async fn a_fork_the_pool_can_never_copy_is_refused_by_name() {
         assert!(
             matches!(
                 error,
-                PlannerError::RsHog { need, held, total }
+                PlannerError::RsHog { need, held, total, .. }
                     if need.slots == 1 && held.slots == 1 && total.slots == 1
             ),
             "{error}"
@@ -299,9 +298,6 @@ impl PoolPort for GrowingPool {
     fn host_stats(&self) -> (u32, u32) {
         (0, 0)
     }
-    fn disk_stats(&self) -> (u32, u32) {
-        (0, 0)
-    }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         Default::default()
     }
@@ -310,9 +306,6 @@ impl PoolPort for GrowingPool {
     }
     fn reclaimable_idle(&self) -> u32 {
         0
-    }
-    fn idle_below_device(&self) -> (u32, u32) {
-        (0, 0)
     }
     fn suspend_capable(&self) -> bool {
         false
@@ -334,24 +327,9 @@ impl PoolPort for GrowingPool {
     fn reclaim_sharing(&self, _working_sets: &[RsWorkingSetId]) -> usize {
         0
     }
-    fn prepare_sweep(
-        &self,
-        _keep: &std::collections::HashSet<crate::store::kv::page_table::WorkingSetId>,
-        _room: usize,
-        _order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        _wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
-    fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
     fn drop_disallowed(&self) -> usize {
         self.sweeps.fetch_add(1, Ordering::SeqCst);
         0
-    }
-    fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
     }
 }
 
@@ -414,7 +392,7 @@ async fn a_program_starts_where_no_engine_is_served() {
     let pool = Arc::new(RegistryPool::new(model, 1, false));
     let none = RsUnits::default();
     assert_eq!(pool.device_stats(), (0, 0));
-    assert_eq!((pool.host_stats(), pool.disk_stats()), ((0, 0), (0, 0)));
+    assert_eq!(pool.host_stats(), (0, 0));
     assert_eq!((pool.device_out(), pool.rs_held()), (0, none));
     assert_eq!(pool.rs_host_stats(), (none, none));
     let planner = Arc::new(ResidencyPlanner::new(pool));

@@ -14,9 +14,7 @@ use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::{Fired, Launched};
 use engine::{ChannelId, InstanceId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
-use eta_compiler::plan::compile_bound;
 use eta_dsl::Traced;
 use eta_dsl::prelude::*;
 use eta_exec::Extents;
@@ -499,16 +497,7 @@ struct Lane {
 fn registration(suite: &Suite) -> (BoundTrace, ProgramRegistration) {
     let bound: BoundTrace = crate::bound::logits(suite.traced.container().clone(), suite.vocab)
         .unwrap_or_else(|e| panic!("{}: binds: {e:?}", suite.name));
-    let stages = compile_bound(&bound);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-    let registration = ProgramRegistration {
-        program_hash: bound.hash,
-        emitted_kernels: emit_program(backend, &stages, &bound),
-        emitter_version: backend.emitter_version(),
-        region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-        launch: eta_compiler::codegen::launch::build(&bound, &stages),
-        ..Default::default()
-    };
+    let registration = crate::guest::registration(&bound, bound.hash);
     (bound, registration)
 }
 

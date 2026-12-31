@@ -136,7 +136,7 @@ impl Model {
             thinking,
             host.short_id.clone(),
             req.choice,
-            !req.callable_tools().is_empty(),
+            &req.callable_tools(),
         );
         if raw {
             demux.verbatim();

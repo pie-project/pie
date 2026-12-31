@@ -2,81 +2,22 @@
 //! One instance's epilogue faulting fails its own lanes: the step settles
 //! with those lanes in `faulted`, and every other lane commits its tokens.
 
-use std::path::Path;
+use crate::common::Weights;
 use std::sync::{Arc, Mutex};
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::micro::{self, VOCAB};
 use backend_cuda::serve::{Attached, Done, StepView};
-use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
-use engine::ProgramRegistration;
+use backend_cuda::{Graphs, Lane, Seated, Shell};
 use engine::frame::Shell as FrameShell;
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
-use poem_compiler::Budget;
+use poem::Request;
 use poem_compiler::testing;
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
 const ROWS: u32 = 3;
-
-struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-fn shell(trace: poem::Trace, path: &Path) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((Graphs::Off, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(trace, &contract, path, Budget::new(2, 64), 256, 2)
-    })
-    .expect("the shell loads");
-    shell.open(0).expect("slot 0 opens");
-    shell.open(1).expect("slot 1 opens");
-    shell
-}
 
 /// An epilogue putting the lane's argmax; `faulting`, it also takes from a
 /// host-written channel nothing was published on, so it never commits.
@@ -128,39 +69,23 @@ fn bind(
     first_channel: u64,
 ) -> engine::InstanceId {
     let bound = crate::bound::logits(epilogue(faulting), VOCAB).expect("the epilogue binds");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
-        .register_program(&ProgramRegistration {
-            program_hash: 0xfa17 + u64::from(faulting),
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(
+            &bound,
+            0xfa17 + u64::from(faulting),
+        ))
         .expect("the program registers");
     let count = bound.container.channels.len();
     let ids: Vec<engine::ChannelId> = (0..count as u64)
         .map(|at| engine::ChannelId(first_channel + at))
         .collect();
-    let slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
     let extents = Extents {
         row_count: 1,
         sampled_rows: 1,
         query_len: 1,
         ..Extents::default()
     };
-    let (scratch, pair) = guest.places(
-        (program, extents),
-        &shell
-            .guest_state(program, extents)
-            .expect("the program's guest state"),
-    );
+    let seat = guest.seat(shell, program, extents, |_| false);
     shell
         .bind_program(
             program,
@@ -170,14 +95,7 @@ fn bind(
             PortMask::NONE,
             &vec![None; count],
             &ids,
-            backend_cuda::program::Slots {
-                instance_chunks: None,
-                instance: slots.0,
-                rings: slots.1,
-                scratch,
-                pair,
-                pair_generation: 0,
-            },
+            seat,
         )
         .expect("the instance binds")
 }
@@ -241,23 +159,32 @@ fn a_faulted_epilogue_faults_its_own_lanes() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("lane-fault-micro", &Micro, Platform::Cuda);
+    let trace = micro::trace("lane-fault-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 4242).write(dir.path());
     let word = trace.facts.word(&Request::new(ROWS, false));
     let tokens: Vec<Vec<u32>> = vec![vec![3, 9, 27], vec![5, 25, 61]];
 
-    let mut plain = shell(trace.clone(), &path);
+    let mut plain = micro::load(
+        &trace,
+        &path,
+        (2, 64),
+        micro::CONTEXT,
+        2,
+        micro::pinned(Graphs::Off),
+    );
     let want = fire(&mut plain, word, &tokens, &[], None);
     drop(plain);
 
-    let mut shell = shell(trace, &path);
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (2, 64),
+        micro::CONTEXT,
+        2,
+        micro::pinned(Graphs::Off),
+    );
+    let mut guest = crate::guest::Guest::in_shell(&mut shell);
     let sound = bind(&mut shell, &mut guest, false, 1);
     let faulting = bind(&mut shell, &mut guest, true, 11);
     let attachments = [

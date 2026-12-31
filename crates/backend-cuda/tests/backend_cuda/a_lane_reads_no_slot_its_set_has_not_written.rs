@@ -5,75 +5,26 @@
 //! fire runs; a lane reads what its set wrote, as far as the runtime knows
 //! it or as the fires the engine admitted since carried it.
 
-use std::path::Path;
-
-use crate::common_encoder::{Weights, contract_for};
-use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
+use crate::common::Weights;
+use crate::common::micro::{self, PAGE, VOCAB};
+use backend_cuda::{Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
-use poem_compiler::Budget;
+use poem::Request;
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
-const PAGE: u32 = 16;
 const PROMPT: u32 = 40;
 
-/// One attention layer, its logits over every row.
-struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-fn shell(trace: poem::Trace, path: &Path, graphs: Graphs) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((graphs, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(trace, &contract, path, Budget::new(4, 64), 256, 6)
-    })
-    .expect("the shell loads")
-}
-
 fn serve(graphs: Graphs) {
-    let trace = trace_hybrid("extent-micro", &Micro, Platform::Cuda);
+    let trace = micro::trace("extent-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 2209).write(dir.path());
-    let mut shell = shell(trace.clone(), &path, graphs);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (4, 64),
+        micro::CONTEXT,
+        6,
+        micro::pinned(graphs),
+    );
     // One run of pages, which set 1 writes first and set 2 takes after.
     let pages: Vec<u32> = (0..256 / PAGE).collect();
     let word = |rows: u32| trace.facts.word(&Request::new(rows, false));

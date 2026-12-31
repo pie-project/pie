@@ -307,8 +307,6 @@ pub struct Enabled {
     pub coopmat: bool,
     /// Those of bf16, read as they are stored.
     pub coopmat_bf16: bool,
-    pub external_memory_fd: bool,
-    pub external_semaphore_fd: bool,
 }
 
 impl Core {
@@ -437,6 +435,7 @@ impl Core {
         Ok(())
     }
 
+    /// Runs `record`'s commands behind every submission before, and waits.
     pub(crate) fn submit_once(
         &self,
         transfer: &Transfer,
@@ -455,6 +454,7 @@ impl Core {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| self.fault("vkBeginCommandBuffer", e))?;
+            after_all(d, transfer.cmd);
             record(d, transfer.cmd);
             d.end_command_buffer(transfer.cmd)
                 .map_err(|e| self.fault("vkEndCommandBuffer", e))?;
@@ -483,6 +483,31 @@ impl Core {
             )?);
         }
         Ok(transfer.staging.as_ref().expect("just made"))
+    }
+}
+
+/// Holds what `cmd` records next behind every command submitted before it,
+/// whose writes it sees: submissions run beside one another otherwise.
+///
+/// # Safety
+///
+/// `cmd` is recording, outside a render pass, and the caller's alone.
+unsafe fn after_all(d: &ash::Device, cmd: vk::CommandBuffer) {
+    let all = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    // SAFETY: the caller's contract; a global memory barrier across all
+    // stages is valid on any queue.
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[all],
+            &[],
+            &[],
+        );
     }
 }
 
@@ -1611,10 +1636,6 @@ impl Context {
                 .contains(vk::ShaderStageFlags::COMPUTE))
         .then_some(32u32);
         let subgroup_min = pinned.unwrap_or(subgroup_min);
-        let external_memory_fd = has_extension(&device_exts, ash::khr::external_memory::NAME)
-            && has_extension(&device_exts, ash::khr::external_memory_fd::NAME);
-        let external_semaphore_fd = has_extension(&device_exts, ash::khr::external_semaphore::NAME)
-            && has_extension(&device_exts, ash::khr::external_semaphore_fd::NAME);
         // PowerVR's shader compiler faults on the coopmat kernels
         // (SIGSEGV in `emitCooperativeMatrixOp`, a C-Series), and its
         // profile tunes the register-tiled ones.
@@ -1639,8 +1660,6 @@ impl Context {
                 && multiplies(COMPONENT_BFLOAT16)
                 && fbf.shader_bfloat16_type == vk::TRUE
                 && fbf.shader_bfloat16_cooperative_matrix == vk::TRUE,
-            external_memory_fd,
-            external_semaphore_fd,
         };
         // A recording's pool segment bindings are written as the segments
         // are backed and given back, while it stands: update-after-bind
@@ -1706,14 +1725,6 @@ impl Context {
         }
         if enabled.coopmat_bf16 {
             exts.push(SHADER_BFLOAT16.as_ptr());
-        }
-        if enabled.external_memory_fd {
-            exts.push(ash::khr::external_memory::NAME.as_ptr());
-            exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
-        }
-        if enabled.external_semaphore_fd {
-            exts.push(ash::khr::external_semaphore::NAME.as_ptr());
-            exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
         }
         // A device that states it must have it named.
         if has_extension(&device_exts, ash::khr::portability_subset::NAME) {
@@ -2099,11 +2110,6 @@ impl Context {
     #[must_use]
     pub fn device_index(&self) -> u32 {
         self.device_index
-    }
-
-    #[must_use]
-    pub fn pipeline_cache_path(&self) -> Option<&std::path::Path> {
-        self.pipeline_cache.path()
     }
 
     #[must_use]
@@ -2650,18 +2656,7 @@ impl Context {
         // SAFETY: `cmd` is recording and owned here; a global memory barrier
         // across all stages is valid on any queue.
         unsafe {
-            let all = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[all],
-                &[],
-                &[],
-            );
+            after_all(d, cmd);
         }
         let timing = if crate::encode::profiling() && core.limits.timestamp_period > 0.0 {
             // SAFETY: `d` is live; a nonzero `timestampPeriod` means the
@@ -4219,18 +4214,7 @@ impl Frame {
             )
             .map_err(|e| core.fault("vkBeginCommandBuffer", e))?;
             self.inner.begun();
-            let all = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(
-                next,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[all],
-                &[],
-                &[],
-            );
+            after_all(d, next);
         }
         self.hazards_settled();
         Ok(())
@@ -4490,11 +4474,7 @@ impl Frame {
         on_done: Option<backend_gpu::backend::OnDone>,
     ) -> Result<Pending> {
         self.stamp_end();
-        let at = crate::encode::profiling().then(std::time::Instant::now);
         self.submit()?;
-        if let Some(at) = at {
-            crate::encode::credit_submit(at.elapsed().as_nanos() as u64);
-        }
         Ok(Pending::watched(Pending::of_frame(&self.inner), on_done))
     }
 }
@@ -4803,7 +4783,6 @@ impl Kept {
         // had landed before the arm was taken again.
         core.stands()?;
         let fence = core.lend_fence()?;
-        let at = crate::encode::profiling().then(std::time::Instant::now);
         {
             let head = self.head.filter(|_| self.copy.swap(true, Ordering::AcqRel));
             let bufs: Vec<vk::CommandBuffer> = head.into_iter().chain([self.inner.cmd()]).collect();
@@ -4820,9 +4799,6 @@ impl Kept {
                 }
                 return Err(core.fault("vkQueueSubmit", e));
             }
-        }
-        if let Some(at) = at {
-            crate::encode::credit_submit(at.elapsed().as_nanos() as u64);
         }
         let submission = Arc::new(Submission {
             inner: Arc::clone(&self.inner),
@@ -5027,7 +5003,6 @@ impl Pending {
     pub fn wait(&self) -> Result<()> {
         let inner = &self.submission.inner;
         let core = &inner.core;
-        let at = crate::encode::profiling().then(std::time::Instant::now);
         match &self.landing {
             Some(landing) => landing.wait(),
             None => {
@@ -5037,9 +5012,6 @@ impl Pending {
             }
         }
         .map_err(|e| core.fault("vkWaitForFences", e))?;
-        if let Some(at) = at {
-            crate::encode::credit_fence(at.elapsed().as_nanos() as u64);
-        }
         inner.landed_pools();
         inner.harvest_timing();
         Ok(())

@@ -4,7 +4,7 @@
 //! 1.5's are framed.
 
 use super::{BOS, EOM, EOT, GLIMMER15, MESSAGE, Media, START, instructions, tool_name};
-use crate::tools::xml::{arguments, tojson};
+use crate::tools::schema::{arguments, tojson};
 use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
@@ -94,7 +94,6 @@ impl System {
         let schema = match &req.response_format {
             ResponseFormat::JsonSchema(schema) => serde_json::from_str::<Value>(schema)
                 .ok()
-                .filter(Value::is_object)
                 .map(|schema| tojson(&schema)),
             _ => None,
         };

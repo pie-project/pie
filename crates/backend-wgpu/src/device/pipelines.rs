@@ -573,26 +573,7 @@ pub struct Pipelines {
     binds: RefCell<BindCache>,
     /// One layout for every kernel that declares the same bindings.
     layouts: RefCell<HashMap<LayoutKey, wgpu::BindGroupLayout>>,
-    bind_hits: Cell<u64>,
     bind_misses: Cell<u64>,
-}
-
-static BIND_TRAFFIC: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-#[must_use]
-pub fn bind_traffic() -> (u64, u64) {
-    (
-        BIND_TRAFFIC[0].load(std::sync::atomic::Ordering::Relaxed),
-        BIND_TRAFFIC[1].load(std::sync::atomic::Ordering::Relaxed),
-    )
-}
-
-pub(crate) fn reset_bind_traffic() {
-    BIND_TRAFFIC[0].store(0, std::sync::atomic::Ordering::Relaxed);
-    BIND_TRAFFIC[1].store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl std::fmt::Debug for Pipelines {
@@ -643,11 +624,6 @@ impl Pipelines {
         self.bind_misses.get()
     }
 
-    #[must_use]
-    pub fn bind_traffic(&self) -> (u64, u64) {
-        (self.bind_hits.get(), self.bind_misses.get())
-    }
-
     /// The bind group of `pipeline` over `views`, its uniform the frames'
     /// uniform buffer, which a dispatch reads at a dynamic offset (the
     /// frame's slot): one group for every set of views, whatever the scalars.
@@ -664,12 +640,9 @@ impl Pipelines {
         let layout = rebased.map_or(&pipeline.layout, |rebased| &rebased.layout);
         let hash = bind_hash(layout, views, uniform_bytes);
         if let Some(group) = self.binds.borrow().get(hash, layout, views, uniform_bytes) {
-            self.bind_hits.set(self.bind_hits.get() + 1);
-            BIND_TRAFFIC[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(group.clone());
         }
         self.bind_misses.set(self.bind_misses.get() + 1);
-        BIND_TRAFFIC[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let group = group_of(core, pipeline, views, uniform_bytes, rebased)?;
         self.binds
             .borrow_mut()

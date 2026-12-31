@@ -251,11 +251,6 @@ impl Session {
         Ok(session)
     }
 
-    /// Points the rings at `place`, where their pool slots lie now.
-    pub fn rebase(&mut self, place: &super::launch::Place) -> Result<()> {
-        self.rings.rebase(place)
-    }
-
     /// Each ring's cell at `place`, pointing nothing ([`Rings::cells`]).
     pub fn ring_cells(&self, place: &super::launch::Place) -> Result<Vec<u64>> {
         self.rings.cells(place)
@@ -368,16 +363,6 @@ impl Session {
     #[must_use]
     pub const fn fires(&self) -> u64 {
         self.fires
-    }
-
-    #[must_use]
-    pub const fn poisoned(&self) -> bool {
-        self.poisoned
-    }
-
-    /// Fails the instance: every later fire of it is refused by name.
-    pub fn poison(&mut self) {
-        self.poisoned = true;
     }
 
     #[must_use]
@@ -503,12 +488,6 @@ impl Session {
     /// The beam group's state as its bind laid it in the instance's scratch.
     pub fn set_beam(&mut self, beam: Option<super::launch::BeamLayout>) {
         self.beam = beam;
-    }
-
-    /// Where the instance's item lies now.
-    #[must_use]
-    pub fn instance_base(&self) -> u64 {
-        self.rings.instance_base()
     }
 
     /// The device cell a decode envelope's beams' parents are read from,

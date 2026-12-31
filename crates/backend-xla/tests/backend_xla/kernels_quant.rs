@@ -8,7 +8,6 @@
 use backend_xla::bench::{Bench, assert_close, round_bf16};
 use backend_xla::handle::{Bank, Tensor};
 use backend_xla::lower::stablehlo::hlo::f16_bits;
-use backend_xla::lower::stablehlo::linear::kquant;
 use dtype::Dtype;
 
 fn hash(i: usize, seed: u32) -> u32 {
@@ -43,22 +42,12 @@ fn f16_to_f32(h: u16) -> f32 {
 
 /// `x · wᵀ` over bf16-rounded weights, accumulated in f64.
 fn gemm_ref(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
-    gemm_at(x, w, m, n, k, true)
-}
-
-/// `x · wᵀ`, the weights rounded to bf16 first when `round`.
-fn gemm_at(x: &[f32], w: &[f32], m: usize, n: usize, k: usize, round: bool) -> Vec<f32> {
     let mut y = vec![0.0; m * n];
     for r in 0..m {
         for c in 0..n {
             let mut acc = 0.0f64;
             for i in 0..k {
-                let wv = if round {
-                    round_bf16(w[c * k + i])
-                } else {
-                    w[c * k + i]
-                };
-                acc += f64::from(x[r * k + i]) * f64::from(wv);
+                acc += f64::from(x[r * k + i]) * f64::from(round_bf16(w[c * k + i]));
             }
             y[r * n + c] = acc as f32;
         }
@@ -135,26 +124,16 @@ fn kquant_block(scheme: usize, blk: &[u8]) -> Vec<f32> {
 
 #[test]
 fn every_k_quant_scheme_answers_the_host() {
-    // `m` rows through the in-graph decode and the repacked affine bank
-    // group-batched; `big` rows through the repacked bank's dense decode.
-    let (m, big, n, k) = (4usize, 64usize, 6usize, 768usize);
+    let (m, n, k) = (4usize, 6usize, 768usize);
     let blocks = k / 256;
     let xs = data(m * k, 30);
-    let xb = data(big * k, 31);
     let schemes = [(2usize, 84usize, Dtype::U2g16k), (3, 110, Dtype::I3g16k)];
     let mut b = Bench::new();
     let x = b.bf16(m as u32, k as u32, &xs);
-    let xbig = b.bf16(big as u32, k as u32, &xb);
     struct Case {
         scheme: usize,
         w: Tensor,
         y: Tensor,
-        codes: Tensor,
-        scales: Tensor,
-        biases: Tensor,
-        group: u32,
-        ya: Tensor,
-        yb: Tensor,
         dense: Vec<f32>,
     }
     let mut cases = Vec::new();
@@ -182,18 +161,10 @@ fn every_k_quant_scheme_answers_the_host() {
         } else {
             t
         };
-        let group: u32 = 16;
-        let groups = k as u32 / group;
         cases.push(Case {
             scheme,
             w: t,
             y: b.zeros(Dtype::Bf16, m as u32, n as u32),
-            codes: b.zeros(Dtype::U8, n as u32, k as u32),
-            scales: b.zeros(Dtype::F32, n as u32, groups),
-            biases: b.zeros(Dtype::F32, n as u32, groups),
-            group,
-            ya: b.zeros(Dtype::Bf16, m as u32, n as u32),
-            yb: b.zeros(Dtype::Bf16, big as u32, n as u32),
             dense: w,
         });
     }
@@ -203,19 +174,6 @@ fn every_k_quant_scheme_answers_the_host() {
         .run(|ctx| {
             for c in &cases {
                 backend_xla::lower::linear::kquant(ctx, false, x, c.w, c.y)?;
-                let scheme = backend_xla::lower::linear::kquant_to_affine(
-                    ctx, c.w, k as u32, c.codes, c.scales, c.biases,
-                )?;
-                assert_eq!(kquant::affine_group(scheme), c.group);
-                let bank = Bank {
-                    codes: c.codes,
-                    scales: c.scales,
-                    biases: Some(c.biases),
-                    group: c.group,
-                    bits: 8,
-                };
-                backend_xla::lower::linear::quant(ctx, false, x, bank, c.ya)?;
-                backend_xla::lower::linear::quant(ctx, false, xbig, bank, c.yb)?;
             }
             backend_xla::lower::linear::kquant(ctx, true, x, lm_w, lm)
         })
@@ -224,26 +182,59 @@ fn every_k_quant_scheme_answers_the_host() {
         return;
     }
     for c in &cases {
-        eprintln!("q{}_k", c.scheme);
         let want = gemm_ref(&xs, &c.dense, m, n, k);
         let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
         assert!(scale > 0.1, "q{}_k answers something", c.scheme);
         let tol = 1e-2 * scale.max(1.0);
         assert_close(&b.read_f32(c.y), &want, tol, 1e-2);
-        let exact = gemm_at(&xs, &c.dense, m, n, k, false);
-        assert_close(&b.read_f32(c.ya), &exact, tol, 1e-2);
-        assert_close(
-            &b.read_f32(c.yb),
-            &gemm_ref(&xb, &c.dense, big, n, k),
-            tol,
-            1e-2,
-        );
-        assert!(
-            b.bytes(c.codes).iter().all(|&q| q < 64),
-            "codes fit six bits"
-        );
     }
     let want = gemm_ref(&xs, &cases[1].dense, m, n, k);
     let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
     assert_close(&b.read_f32(lm), &want, 1e-2 * scale.max(1.0), 1e-2);
+}
+
+/// A bank of eight-bit codes, a scale and a bias a group, answers in the few
+/// rows its groups are batched for and in the many its plane is decoded for.
+#[test]
+fn an_affine_bank_answers_the_host_batched_and_decoded() {
+    let (n, k, group) = (6usize, 768usize, 16usize);
+    let codes = bytes(n * k, 50);
+    let scales: Vec<f32> = data(n * k / group, 51)
+        .iter()
+        .map(|v| v.abs() / 64.0)
+        .collect();
+    let biases = data(n * k / group, 52);
+    let w: Vec<f32> = (0..n * k)
+        .map(|i| scales[i / group] * f32::from(codes[i]) + biases[i / group])
+        .collect();
+    let mut b = Bench::new();
+    let groups = (k / group) as u32;
+    let bank = Bank {
+        codes: b.u8(n as u32, k as u32, &codes),
+        scales: b.f32(n as u32, groups, &scales),
+        biases: Some(b.f32(n as u32, groups, &biases)),
+        group: group as u32,
+        bits: 8,
+    };
+    let runs = [4usize, 64].map(|m| {
+        let x = data(m * k, 53);
+        let xt = b.bf16(m as u32, k as u32, &x);
+        (m, x, xt, b.zeros(Dtype::Bf16, m as u32, n as u32))
+    });
+    if !b
+        .run(|ctx| {
+            for (_, _, x, y) in &runs {
+                backend_xla::lower::linear::quant(ctx, false, *x, bank, *y)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (m, x, _, y) in &runs {
+        let want = gemm_ref(x, &w, *m, n, k);
+        let scale = want.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+        assert_close(&b.read_f32(*y), &want, 1e-2 * scale, 1e-2);
+    }
 }

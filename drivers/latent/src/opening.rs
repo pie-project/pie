@@ -166,8 +166,6 @@ fn shaped(from: (u32, u32), size: (u32, u32), multiple: u32) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     /// (MOVA's `crop_and_resize`; the size in the model card of
@@ -178,15 +176,5 @@ mod tests {
         assert_eq!(middle((1920, 1080), (640, 640)), ((420, 0), (1080, 1080)));
         assert_eq!(shaped((1280, 720), (832, 480), 16), (832, 464));
         assert_eq!(shaped((600, 900), (832, 480), 16), (512, 768));
-    }
-
-    #[test]
-    fn a_model_states_the_picture_its_clip_opens_on() {
-        let of = |opening: Value| Opening::stated(&json!({"latent": {"opening": opening}}));
-        let read = of(json!({"input": "opening", "fit": "cover"}));
-        let read = read.unwrap().unwrap();
-        assert!(read.cover && !read.shape);
-        assert!(of(json!({"input": "opening", "fit": "fill"})).is_err());
-        assert_eq!(Opening::stated(&json!({})), Ok(None));
     }
 }

@@ -123,11 +123,6 @@ fn operands(e: &Expr) -> Vec<Operand> {
     }
 }
 
-/// `kernel`'s body, its source.
-pub fn body(kernel: &Kernel) -> Result<String, Unprinted> {
-    body_with(kernel, None)
-}
-
 /// The lanes of a wavefront on CDNA: a packing pays only past one.
 const WAVE: u32 = 64;
 
@@ -590,13 +585,8 @@ fn elements(
     Ok(())
 }
 
-/// [`body`], its vectors laid out and its turn computed where taken as
-/// `packing` says.
-pub fn body_with(kernel: &Kernel, packing: Option<&Packing>) -> Result<String, Unprinted> {
-    body_with_specs(kernel, packing, 0)
-}
-
-/// [`body_with`] with Tier 2 [`poem_loop::SpecScalar`] launch fields.
+/// `kernel` printed as `struct Body`, `packing` its turned vectors, with
+/// Tier 2 [`poem_loop::SpecScalar`] launch fields.
 pub fn body_with_specs(
     kernel: &Kernel,
     packing: Option<&Packing>,

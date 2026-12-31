@@ -152,6 +152,7 @@ pub trait Context<B: GpuApi> {
     /// The owner whose buffers it gives no more than so many bytes, though it
     /// states room for more: a stated device's alone
     /// ([`crate::named::Facts::withholding`]).
+    #[cfg(feature = "test-limits")]
     fn withheld(&self) -> Option<(Owner, u64)> {
         None
     }

@@ -7,7 +7,6 @@
 
 use dtype::Dtype;
 
-use super::PrefillPlan;
 use super::paged::{Paged, Tables, Walk, kv_heads_agree};
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::tensor::{KvPool, RaggedTensor, Stored};
@@ -58,7 +57,7 @@ fn u8_mask(op: &'static str, mask: impl Stored) -> Result<(), Error> {
 
 pub fn prefill<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     pool: &KvPool<T>,
     window: Option<u32>,
     head_dim: u32,
@@ -69,23 +68,13 @@ pub fn prefill<T: Stored>(
 ) -> Result<Paged<T>, Error> {
     const OP: &str = "attn.prefill";
     kv_heads_agree(OP, pool, head_dim, kv_heads)?;
-    let c = call(
-        OP,
-        q,
-        Tables::prefill(plan),
-        window,
-        true,
-        head_dim,
-        sm_scale,
-        o,
-        None,
-    );
+    let c = call(OP, q, *plan, window, true, head_dim, sm_scale, o, None);
     Ok(c)
 }
 
 pub fn prefill_lse<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     pool: &KvPool<T>,
     window: Option<u32>,
     head_dim: u32,
@@ -97,17 +86,7 @@ pub fn prefill_lse<T: Stored>(
 ) -> Result<Paged<T>, Error> {
     const OP: &str = "attn.prefill";
     kv_heads_agree(OP, pool, head_dim, kv_heads)?;
-    let c = call(
-        OP,
-        q,
-        Tables::prefill(plan),
-        window,
-        true,
-        head_dim,
-        sm_scale,
-        o,
-        Some(lse),
-    );
+    let c = call(OP, q, *plan, window, true, head_dim, sm_scale, o, Some(lse));
     Ok(c)
 }
 
@@ -117,7 +96,7 @@ pub fn prefill_lse<T: Stored>(
 /// Reference: kernels-metal `attn::arbiter::masked`.
 pub fn masked<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     mask: T,
     window: Option<u32>,
     causal: bool,
@@ -128,14 +107,14 @@ pub fn masked<T: Stored>(
 ) -> Result<Paged<T>, Error> {
     const OP: &str = "attn.prefill";
     u8_mask(OP, mask)?;
-    let tables = Tables::prefill(plan).with_mask(mask);
+    let tables = (*plan).with_mask(mask);
     let c = call(OP, q, tables, window, causal, head_dim, sm_scale, o, None);
     Ok(c)
 }
 
 pub fn masked_lse<T: Stored>(
     q: RaggedTensor<T>,
-    plan: &PrefillPlan<T>,
+    plan: &Tables<T>,
     mask: T,
     window: Option<u32>,
     causal: bool,
@@ -147,7 +126,7 @@ pub fn masked_lse<T: Stored>(
 ) -> Result<Paged<T>, Error> {
     const OP: &str = "attn.prefill";
     u8_mask(OP, mask)?;
-    let tables = Tables::prefill(plan).with_mask(mask);
+    let tables = (*plan).with_mask(mask);
     let c = call(
         OP,
         q,

@@ -1,5 +1,5 @@
 use crate::msl_corpus::Served;
-use eta_compiler::codegen::cuda::emit_fused_region;
+use eta_compiler::codegen::cuda::emit_region;
 use eta_compiler::plan::{CompiledStage, compile_bound};
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -138,7 +138,7 @@ fn assert_whole_reads_are_whole(name: &str, stage: &CompiledStage) {
                  in one region"
             );
         }
-        let source = emit_fused_region("whole", stage, region).expect("the CUDA emitter serves it");
+        let source = emit_region("whole", stage, region).expect("the CUDA emitter serves it");
         assert_eq!(
             row_kinds(&source)[state as usize],
             "0u",

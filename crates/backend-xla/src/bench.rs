@@ -1,4 +1,4 @@
-//! A one-kernel test bench: host arrays in, one kernels-xla entry emitted as
+//! A one-kernel test bench: host arrays in, one lowering entry emitted as
 //! its own module, run on the device, host arrays out.
 //!
 //! Every handle is its own root. A handle a kernel reads before writing is a
@@ -21,9 +21,18 @@ use dtype::Dtype;
 
 use crate::pjrt::{Arg, Client, ElementType};
 
+/// Says that this test ran nothing, and `why`: past the test harness's
+/// capture, which would hide it behind the pass.
+pub fn skipped(why: &str) {
+    use std::io::Write as _;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("a device test");
+    let _ = writeln!(std::io::stderr(), "SKIPPED {test}: no PJRT plugin: {why}");
+}
+
 /// The process's device client, or `None` (tests skip) when no plugin loads.
 pub fn client() -> Option<&'static Mutex<Client>> {
-    static CLIENT: OnceLock<Option<Mutex<Client>>> = OnceLock::new();
+    static CLIENT: OnceLock<Result<Mutex<Client>, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             let lock = lock_device();
@@ -38,15 +47,16 @@ pub fn client() -> Option<&'static Mutex<Client>> {
                         !(why.contains("lockfile") || why.contains("already in use")),
                         "the TPU stayed held by another process: {why}"
                     );
-                    eprintln!("no PJRT plugin, skipping device tests: {why}");
-                    return None;
+                    return Err(why);
                 }
             };
             // The lock is held for the life of the process.
             std::mem::forget(lock);
-            Some(Mutex::new(client))
+            Ok(Mutex::new(client))
         })
         .as_ref()
+        .map_err(|why| skipped(why))
+        .ok()
 }
 
 /// Takes the process-wide device lock (see the module doc); held while the
@@ -234,143 +244,6 @@ impl Bench {
             .iter()
             .map(|c| i32::from_le_bytes(*c))
             .collect()
-    }
-
-    /// Emits `body` once, compiles it, and runs it `iters` times on the
-    /// same inputs; the mean seconds per run (`None` without a device). The
-    /// host arrays are not updated.
-    pub fn time(
-        &mut self,
-        iters: u32,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
-    ) -> Result<Option<f64>, String> {
-        self.time_with(iters, &[], false, body)
-    }
-
-    /// [`Bench::time`] with the runs queued back to back (only the last
-    /// waited for): the device's time a run, without the launch's.
-    pub fn time_pipelined(
-        &mut self,
-        iters: u32,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
-    ) -> Result<Option<f64>, String> {
-        self.time_with(iters, &[], true, body)
-    }
-
-    fn time_with(
-        &mut self,
-        iters: u32,
-        in_place: &[Tensor],
-        pipelined: bool,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
-    ) -> Result<Option<f64>, String> {
-        let Some(client) = client() else {
-            return Ok(None);
-        };
-        let tracer = Tracer {
-            tuning: self
-                .tuning
-                .unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
-            func: RefCell::new(Func::new("main")),
-            env: RefCell::new(Roots {
-                shapes: self
-                    .arrays
-                    .iter()
-                    .map(|a| (a.dtype, a.rows, a.width))
-                    .collect(),
-                ..Roots::default()
-            }),
-        };
-        body(&tracer).map_err(|e| e.to_string())?;
-        let Tracer { func, env, .. } = tracer;
-        let mut func = func.into_inner();
-        let env = env.into_inner();
-        let written: Vec<u32> = env.written.iter().copied().collect();
-        let results: Vec<Val> = written.iter().map(|b| env.current[b]).collect();
-        // param index -> result index, for the donated handles.
-        let mut donated: Vec<(usize, usize)> = Vec::new();
-        for (p, b) in env.params.iter().enumerate() {
-            if in_place.iter().any(|t| t.buf == *b)
-                && let Some(r) = written.iter().position(|w| w == b)
-            {
-                func.alias(p, r as u32);
-                donated.push((p, r));
-            }
-        }
-        let text = func.module("bench", &results);
-        self.last_module = text.clone();
-        let client = client.lock().map_err(|e| e.to_string())?;
-        let dev = client.device(0).ok_or("the client addresses no device")?;
-        let exe = client.compile(&text).map_err(|e| e.to_string())?;
-        let mut uploads: Vec<Option<crate::pjrt::Buffer>> = Vec::new();
-        for &b in &env.params {
-            let a = &self.arrays[b as usize];
-            uploads.push(Some(
-                client
-                    .upload(
-                        dev,
-                        &a.bytes,
-                        element_type(a.dtype),
-                        &[i64::from(a.rows), i64::from(a.width)],
-                    )
-                    .map_err(|e| e.to_string())?,
-            ));
-        }
-        let mut run = |wait: bool| -> Result<Option<crate::pjrt::Event>, String> {
-            let mut args = Vec::with_capacity(uploads.len());
-            let mut taken: Vec<Option<crate::pjrt::Buffer>> = Vec::with_capacity(uploads.len());
-            for (p, u) in uploads.iter_mut().enumerate() {
-                if donated.iter().any(|&(dp, _)| dp == p) {
-                    taken.push(u.take());
-                } else {
-                    taken.push(None);
-                }
-            }
-            for (p, t) in taken.into_iter().enumerate() {
-                match t {
-                    Some(b) => args.push(Arg::Donate(b)),
-                    None => args.push(Arg::Keep(uploads[p].as_ref().expect("a kept param"))),
-                }
-            }
-            let (outs, done) = exe.execute(dev, args).map_err(|e| e.to_string())?;
-            let mut outs: Vec<Option<crate::pjrt::Buffer>> = outs.into_iter().map(Some).collect();
-            for &(p, r) in &donated {
-                uploads[p] = outs[r].take();
-            }
-            drop(outs);
-            if wait {
-                done.wait().map_err(|e| e.to_string())?;
-                return Ok(None);
-            }
-            Ok(Some(done))
-        };
-        run(true)?;
-        run(true)?;
-        // `PIE_XLA_BENCH_TRACE=<dir>`: a device trace of the timed runs.
-        let trace = std::env::var_os("PIE_XLA_BENCH_TRACE").and_then(|d| {
-            Some((
-                d,
-                crate::pjrt::profiler::Profiler::start(client.api()).ok()?,
-            ))
-        });
-        let started = std::time::Instant::now();
-        let mut last = None;
-        for i in 0..iters {
-            last = run(!pipelined || i + 1 == iters)?;
-        }
-        if let Some(e) = last {
-            e.wait().map_err(|e| e.to_string())?;
-        }
-        if let Some((dir, p)) = trace {
-            static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let bytes = p.finish().map_err(|e| e.to_string())?;
-            let path = std::path::Path::new(&dir).join(format!("bench-{seq}.xplane.pb"));
-            std::fs::write(path, bytes).map_err(|e| e.to_string())?;
-        }
-        Ok(Some(
-            started.elapsed().as_secs_f64() / f64::from(iters.max(1)),
-        ))
     }
 
     /// Emits `body` as one module, runs it, and lands every handle it wrote.

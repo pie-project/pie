@@ -2,7 +2,7 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{
-    Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -24,7 +24,7 @@ pub fn hash_route(
     weights: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    debug_assert_eq!(logits.dtype, Dtype::Bf16, "`{OP}` reads bf16 router logits");
+    reads(OP, "the router's logits", logits.dtype, Dtype::Bf16)?;
     debug_assert_eq!(
         logits.rows, routes.rows,
         "the router logits are one row per token row"
@@ -33,11 +33,8 @@ pub fn hash_route(
         matches!(ids.dtype, Dtype::I32 | Dtype::U32),
         "`{OP}` gathers by a 32-bit token id column"
     );
-    debug_assert_eq!(tid2eid.dtype, Dtype::I64, "`{OP}` reads the i64 hash table");
-    debug_assert_eq!(
-        tid2eid.width, top_k,
-        "the hash table names `top_k` experts per token id"
-    );
+    reads(OP, "the hash table", tid2eid.dtype, Dtype::I64)?;
+    reads(OP, "the hash table's experts a token", tid2eid.width, top_k)?;
     debug_assert_eq!(routes.dtype, Dtype::I32, "`{OP}` lands i32 routes");
     debug_assert_eq!(weights.dtype, Dtype::F32, "`{OP}` lands f32 route weights");
     debug_assert!(

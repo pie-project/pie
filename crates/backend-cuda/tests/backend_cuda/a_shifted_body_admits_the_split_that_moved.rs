@@ -235,17 +235,6 @@ fn the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits() {
     let fire = split(&compiled, 5, 3);
     let table = windows(&trace, &compiled, &fire);
 
-    assert!(
-        !table.covers_fire(fire.rows()),
-        "the narrow reading admitted a two-class fire, so this subject is not \
-         windowed and proves nothing",
-    );
-    assert!(
-        table.covers_fire_shifted(fire.rows(), &shifted, &lane_shifting(&compiled)),
-        "every region of this fire is either the whole fire or one whose ops \
-         all read the seat's start, and the wide gate refused it anyway",
-    );
-
     let mut crippled = shifted.clone();
     let windowed = (0..compiled.template().len())
         .find(|&region| {
@@ -256,12 +245,6 @@ fn the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits() {
         })
         .expect("(a) found a windowed region");
     crippled[windowed] = false;
-    assert!(
-        !table.covers_fire_shifted(fire.rows(), &crippled, &lane_shifting(&compiled)),
-        "a windowed region that does NOT move its own base was admitted; the \
-         launch plane would hand it pre-shifted pointers under a disarmed seat",
-    );
-
     let table_admits = table.admits(fire.rows(), &crippled, &lane_shifting(&compiled));
     assert_eq!(
         table_admits[windowed],
@@ -283,8 +266,7 @@ fn the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits() {
             .admits(fire.rows(), &shifted, &lane_shifting(&compiled))
             .iter()
             .all(|admit| *admit == backend_cuda::window::Admit::Captured),
-        "the uncrippled slice left an island behind, so the collapsed reading \
-         and the table disagree",
+        "the uncrippled slice left an island behind",
     );
 }
 

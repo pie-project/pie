@@ -14,8 +14,8 @@ use crate::executor::arena::ArenaBacking;
 use crate::executor::sink::{MemorySink, TensorSink};
 use crate::plan::LoadPlan;
 
-/// Live counters emitted by [`Execution::run`] for M7 orthogonal weight layout
-/// (`TensorRecipe` zero-copy slices + `<cache_dir>/blobs/<xxh3>` hits/misses).
+/// What [`Execution::run`] counts of its planes: those taken as they lie, and
+/// the repacks it found in or left to `<cache_dir>/blobs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlobStats {
     pub zero_copy_slices: u64,

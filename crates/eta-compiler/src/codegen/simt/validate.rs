@@ -1,46 +1,7 @@
-use crate::codegen::error::{EmitError, RegionForm, ValueLayoutSite};
+use crate::codegen::error::{EmitError, RegionForm};
 use crate::codegen::wellformed::{ops_valid, region_ranges_valid, value_types_valid};
 
 use crate::plan::{CompiledStage, LibraryOp, Region, RegionKind, library_op_for_tag};
-use eta_ir::op::Op;
-use eta_ir::registry::Stage;
-
-pub fn second_party_region_supported(stage: &CompiledStage, region: &Region) -> bool {
-    if region.nodes.len() != 1 {
-        return false;
-    }
-    let node = region.nodes[0].index();
-    let Some(op) = stage.normalized.ops.get(node) else {
-        return false;
-    };
-    let value_types = &stage.normalized.value_types;
-
-    if let Op::SinkCall { name, args } = op {
-        let Some(sink) = stage.normalized.names.get(*name as usize) else {
-            return false;
-        };
-        if !region.outputs.is_empty() || region.inputs.len() != args.len() {
-            return false;
-        }
-        return match sink.as_str() {
-            "attn_page_mask" => {
-                if args.len() != 1 {
-                    return false;
-                }
-                let Some(mask) = value_types.get(region.inputs[0] as usize) else {
-                    return false;
-                };
-                mask.dims.len() == 1 && stage.normalized.stage == Stage::Prologue
-            }
-            "lora" => {
-                (args.len() == 3 || args.len() == 2) && stage.normalized.stage == Stage::Prologue
-            }
-            _ => false,
-        };
-    }
-
-    false
-}
 
 pub fn validate_generated_region(stage: &CompiledStage, region: &Region) -> Result<(), EmitError> {
     if region.nodes.is_empty() {
@@ -65,7 +26,7 @@ pub fn validate_generated_region(stage: &CompiledStage, region: &Region) -> Resu
         }
     }
     value_types_valid(stage)?;
-    ops_valid(stage, ValueLayoutSite::CudaFusedStage)?;
+    ops_valid(stage)?;
     region_ranges_valid(stage, region, RegionForm::Fused)?;
     for &node in &region.nodes {
         let op = &stage.normalized.ops[node.index()];

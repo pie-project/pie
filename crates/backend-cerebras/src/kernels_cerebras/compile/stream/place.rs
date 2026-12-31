@@ -424,9 +424,6 @@ impl std::hash::Hasher for Fx {
     fn write_u32(&mut self, i: u32) {
         self.write_u64(u64::from(i));
     }
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }

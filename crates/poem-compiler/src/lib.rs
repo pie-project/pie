@@ -9,7 +9,6 @@ pub mod chunk;
 pub mod compiled;
 pub mod copy;
 pub mod costs;
-pub mod cse;
 pub mod error;
 pub mod expert;
 pub mod frames;
@@ -65,8 +64,8 @@ pub use budget::{
     voxels_within,
 };
 pub use compiled::{
-    AxisPlan, ClassOrder, CompileReport, CompiledModel, EventId, Fallback, FallbackRow,
-    FallbackTable, Lowering, MaterializedView, Phase, Region,
+    AxisPlan, ClassOrder, CompiledModel, EventId, Fallback, FallbackRow, FallbackTable, Lowering,
+    Phase, Region,
 };
 pub use error::{Error, Share, Unrectangled};
 pub use poem_ir::RowAxis;
@@ -98,9 +97,8 @@ pub fn compile_axes(
     compile_axes_with_order(trace, budgets, profile, None)
 }
 
-/// [`compile_axes`] under an externally frozen Layer 1 [`ClassOrder`]
-/// ([`layout::freeze_order`]) so heterogeneous pipeline stages keep identical
-/// token row order while computing stage-local [`FallbackTable`]s.
+/// [`compile_axes`] under a [`ClassOrder`] stated from without, its
+/// [`FallbackTable`] computed for it.
 pub fn compile_axes_with_order(
     trace: &Trace,
     budgets: &Budgets,
@@ -151,7 +149,7 @@ pub fn swept(trace: &Trace) -> Result<(), Error> {
 /// ([`regime::desugar_with_defaults`]), which is a bit more.
 pub fn swept_on(platform: poem::Platform, mut trace: Trace) -> Result<(), Error> {
     if platform == poem::Platform::Cuda {
-        regime::desugar_with_defaults(&mut trace, &[])?;
+        regime::desugar_with_defaults(&mut trace)?;
     }
     swept(&trace)
 }
@@ -308,43 +306,6 @@ pub fn fit_voxels_by(
     budgets
 }
 
-/// The widths a narrower carve is worth having at. Tokens and lanes price
-/// apart: a lane reads out whole vocabularies, so few long lanes cost far
-/// less than many short ones, however long.
-const ARENA_RUNG_TOKENS: [u32; 4] = [256, 1024, 4096, u32::MAX];
-const ARENA_RUNG_LANES: [u32; 3] = [16, 64, 256];
-
-/// Carves of `compiled`'s arena for narrower fires, smallest first, each
-/// with the fire it covers. Every carve starts at offset 0, so a smaller one
-/// is a prefix of the store and memory can stop where it ends.
-pub fn arena_ladder(
-    trace: &Trace,
-    budgets: &Budgets,
-    compiled: &CompiledModel,
-) -> Result<Vec<(FireRows, ArenaMap)>, Error> {
-    // As the arena for every fire was carved: `compile_axes`.
-    let serial = compiled.concurrency.in_order();
-    let concurrency = if compiled.arena_forked.is_some() {
-        &serial
-    } else {
-        &compiled.concurrency
-    };
-    let rungs = ARENA_RUNG_TOKENS
-        .iter()
-        .flat_map(|&tokens| ARENA_RUNG_LANES.map(|lanes| (tokens, lanes)));
-    let mut ladder = Vec::new();
-    for (tokens, lanes) in rungs {
-        let mut narrow = budgets.clone();
-        narrow.tokens = budgets.tokens.rung(tokens, lanes);
-        let map = arena::carve(trace, &narrow, &compiled.classes, concurrency)?;
-        if map.bytes < compiled.arena.bytes {
-            ladder.push((FireRows::ceilings(&narrow), map));
-        }
-    }
-    ladder.sort_by_key(|(_, map)| map.bytes);
-    Ok(ladder)
-}
-
 /// The carve of `compiled`'s arena for fires of at most `tokens` tokens
 /// (and as many lanes), every other ceiling as `budgets` states it: what
 /// one activation rung lays out. As the arena for every fire was carved.
@@ -411,37 +372,15 @@ pub fn arena_clips(
     Ok(map)
 }
 
-/// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`
-/// or `ScalarField::LaneTokens` interval 0 where `cutpoints[0] == 1`).
+/// The classes of one-token lanes alone (`Builtin::SingleToken`).
 #[must_use]
 pub fn decode_classes(trace: &Trace, classes: &poem_ir::ClassTable) -> poem_ir::ClassSet {
     let mut out = poem_ir::ClassSet::default();
-    let single_bit = trace
-        .facts
-        .table
-        .iter()
-        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
-    let scalar_decode_bit = trace
-        .facts
-        .scalar_axes
-        .iter()
-        .find(|a| {
-            a.field == poem_ir::ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1)
-        })
-        .and_then(|_| {
-            trace.facts.table.iter().position(|f| {
-                *f == poem_ir::Fact::ScalarInterval {
-                    field: poem_ir::ScalarField::LaneTokens,
-                    index: 0,
-                }
-            })
-        });
+    let Some(bit) = trace.facts.single_token() else {
+        return out;
+    };
     for (ci, class) in classes.classes.iter().enumerate() {
-        let is_decode = class.words.iter().all(|&w| {
-            single_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
-                || scalar_decode_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
-        });
-        if is_decode {
+        if class.words.iter().all(|&word| word & (1u64 << bit) != 0) {
             out.insert(ci);
         }
     }

@@ -551,13 +551,6 @@ impl Tuning {
     pub fn vmem_cap(&self) -> i64 {
         self.vmem_bytes / 128 * 110
     }
-
-    /// Bytes of states a decode-form delta rule's round may gather, so the
-    /// round stays on chip.
-    #[must_use]
-    pub fn decode_round_bytes(&self) -> i64 {
-        self.vmem_bytes / 4
-    }
 }
 
 impl Default for Tuning {

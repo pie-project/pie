@@ -1,4 +1,3 @@
-use crate::kernels_slang::collective::band;
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
 
@@ -93,6 +92,7 @@ impl<B: GpuApi> Run<'_, B> {
     }
 
     fn collective(&mut self, op: &Collective) -> Result<(), crate::kernels_slang::Error> {
+        #[cfg(not(target_arch = "wasm32"))]
         let t = |id| self.tensor(id);
         match op {
             Collective::AllReduce { buf, comm, .. } => {
@@ -119,11 +119,9 @@ impl<B: GpuApi> Run<'_, B> {
                     _ => {}
                 }
                 let _ = comm;
-                let mut tensor = t(*buf);
-                if capture_row(self.values(), *buf) {
-                    tensor.rows = self.scored().rows();
-                }
-                band::all_reduce(self.ctx, tensor)
+                Err(crate::kernels_slang::Error::Unsupported {
+                    op: "collective.all_reduce",
+                })
             }
             Collective::AllGather { x, y, comm } => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -163,8 +161,10 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                     _ => {}
                 }
-                let _ = comm;
-                band::all_gather(self.ctx, t(*x), t(*y))
+                let _ = (x, y, comm);
+                Err(crate::kernels_slang::Error::Unsupported {
+                    op: "collective.all_gather",
+                })
             }
             Collective::ReduceScatter { x, y, comm } => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -191,8 +191,10 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                     _ => {}
                 }
-                let _ = comm;
-                band::reduce_scatter(self.ctx, t(*x), t(*y))
+                let _ = (x, y, comm);
+                Err(crate::kernels_slang::Error::Unsupported {
+                    op: "collective.reduce_scatter",
+                })
             }
             Collective::Send { x, comm, tag, .. } => {
                 let is_cap = capture_row(self.values(), *x);

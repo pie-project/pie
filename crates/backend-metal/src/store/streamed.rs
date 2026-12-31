@@ -1,5 +1,4 @@
-//! The weight cache (CONTRACT: `ChunkFacts::weights`, `WeightCache::set_residency`,
-//! `WeightCache::uses`) on unified memory: token-id-gathered table rows and
+//! The weight cache (CONTRACT: `ChunkFacts::weights`, `WeightCache::set_residency`) on unified memory: token-id-gathered table rows and
 //! routed experts in read-only pool slots, read through tables of GPU
 //! addresses.
 //!
@@ -22,7 +21,7 @@
 //! of each of the layer's banks, back to back in the recipe's order. The
 //! select (`linear/moe/select.metal`) reads an output row of an expert
 //! through its piece's address; a layer's reads are counted at its first
-//! bank, an expert at a time, and reported for every piece of it.
+//! bank, an expert at a time.
 //!
 //! **The host copy is the weight itself, read in place.** Metal memory is
 //! unified, so there is no pinned staging copy as on CUDA: an atom no slot
@@ -45,8 +44,7 @@
 //! is given back; from then on a set naming a new slot for an atom, or a set
 //! that is not held, is refused. The kernels do not change between the cases:
 //! one kernel reads through the table whatever the entries say, and reads
-//! the contiguous weight where nothing is stated, so a load that states no
-//! shape runs the kernels it ran before the cache.
+//! the contiguous weight where nothing is stated.
 //!
 //! The address tables and hit counters are buffers the kernels bind; a
 //! weight's own allocation is reached only through addresses, so it is kept
@@ -59,7 +57,7 @@ use crate::kernels_metal::gather::RowTable;
 use crate::kernels_metal::linear::moe::ExpertTable;
 use std::sync::atomic::Ordering;
 
-use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightShape};
+use engine::chunk::{ShapeId, WeightKind, WeightShape};
 
 /// The address table a streamed weight is read through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1043,8 +1041,6 @@ pub struct Cache {
     /// each counting plane's handle on its groups and where they start.
     hits: crate::inputs::Region,
     hit_handles: Vec<Option<(u32, u64)>>,
-    /// Each group's counter as the last [`Cache::uses`] read it.
-    seen: Vec<u32>,
     /// The slot ref each atom is named, if any.
     slots: Vec<Option<u32>>,
     /// The load seated every atom itself (`WeightShape::seated`), until the
@@ -1166,7 +1162,6 @@ impl Cache {
             tables,
             hits,
             hit_handles,
-            seen: Vec::new(),
             preseated: false,
             hosts_resident: false,
             ring: None,
@@ -1833,59 +1828,6 @@ impl Cache {
     #[must_use]
     pub fn released(&self) -> bool {
         self.hosts.iter().all(Option::is_none)
-    }
-
-    /// The atoms named a slot, and all of them.
-    #[must_use]
-    pub fn atoms(&self) -> (u64, u64) {
-        (
-            self.slots.iter().flatten().count() as u64,
-            self.slots.len() as u64,
-        )
-    }
-
-    /// Where the shape's atoms stand.
-    #[must_use]
-    pub fn held(&self) -> WeightHeld {
-        let (resident, all) = self.atoms();
-        WeightHeld {
-            shape: self.shape.id,
-            resident: u32::try_from(resident).unwrap_or(u32::MAX),
-            host: u32::try_from(all - resident).unwrap_or(u32::MAX),
-        }
-    }
-
-    /// Each atom's reads since the last call: a group's count for every
-    /// piece of it (a route reads every piece of its expert). The counters
-    /// only grow (wrapping) and are never written by the host, so this reads
-    /// them while frames are in flight (unified memory) and reports what
-    /// each grew by since the last read; a read a fire in flight has not
-    /// reached yet counts toward the next call.
-    pub fn uses(&mut self, into: &mut Vec<(WeightAtom, u32)>) -> Result<()> {
-        let pieces = self.shape.pieces.max(1);
-        let groups = self.slots.len() / pieces as usize;
-        let mut counted = vec![0u8; groups * 4];
-        self.hits.read(0, &mut counted)?;
-        self.seen.resize(groups, 0);
-        for (group, reads) in counted.as_chunks::<4>().0.iter().enumerate() {
-            let now = u32::from_le_bytes(*reads);
-            let reads = now.wrapping_sub(self.seen[group]);
-            self.seen[group] = now;
-            if reads == 0 {
-                continue;
-            }
-            let first = u32::try_from(group).unwrap_or(u32::MAX) * pieces;
-            into.extend((first..first + pieces).map(|atom| {
-                (
-                    WeightAtom {
-                        shape: self.shape.id,
-                        atom,
-                    },
-                    reads,
-                )
-            }));
-        }
-        Ok(())
     }
 
     /// The slot refs atoms are named, by atom.

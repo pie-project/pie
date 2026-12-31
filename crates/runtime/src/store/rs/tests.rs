@@ -217,3 +217,26 @@ fn a_device_counted_fold_gates_every_copy_until_it_settles() {
     assert!(s.adopt_checkpoint(resumed, &[1; 32]).unwrap());
     assert_eq!(s.frozen(resumed), Ok(7));
 }
+
+/// A fire held out of the engine while its process is away keeps the slots it
+/// touches, and holds back none another fire touched last.
+#[test]
+fn a_parked_fire_holds_back_only_what_it_touches() {
+    let mut s = store();
+    let (parked, other) = (s.create_working_set(geom()), s.create_working_set(geom()));
+    let fire = |s: &mut RsStore, ws| {
+        let prepared = s.prepare_group(ws, true, false, None, None, None);
+        s.publish_prepared(prepared.unwrap()).unwrap()
+    };
+    let held = fire(&mut s, parked);
+    let ran = fire(&mut s, other);
+    s.park_fire(held.seqs(), &[]);
+    s.release_working_set(other);
+    s.release_working_set(parked);
+    assert_eq!(s.available().slots, 10);
+    s.settle(ran);
+    assert_eq!(s.available().slots, 11);
+    s.unpark_fire(held.seqs(), &[]);
+    s.settle(held);
+    assert_eq!(s.available().slots, 12);
+}

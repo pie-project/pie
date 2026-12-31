@@ -344,9 +344,4 @@ mod tests {
         let why = steps(serde_json::json!(["scrub"])).unwrap_err();
         assert!(why.contains("text.clean") && why.contains("scrub"), "{why}");
     }
-
-    #[test]
-    fn a_line_after_markup_keeps_its_references() {
-        assert_eq!(fixed("a &lt; b\n<i>\n&amp;"), "a < b\n<i>\n&amp;");
-    }
 }

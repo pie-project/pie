@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A lane's stated mask narrows the rows its attention reads, where the
 //! model states a mask on one attention of two: an image lane's rows attend
 //! their own, then two text lanes, one group, attend what each one's mask
@@ -54,11 +52,9 @@ impl ForwardHybrid for Attending {
 
 #[test]
 fn a_stated_group_mask_hides_its_own_lane_s_rows() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-{NAME}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");

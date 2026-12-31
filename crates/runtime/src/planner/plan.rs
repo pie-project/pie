@@ -5,7 +5,6 @@ use tokio::sync::Notify;
 
 use super::grant::{AllocationGrant, Demand, DevicePageReservation, RsSlotReservation};
 use super::holdings::{swapped_page_count, swapped_rs_units};
-use super::inner::RestoreGate;
 use super::pool::{IdleShort, RunNeed};
 use super::proc::{PendingBind, Residency};
 use super::residency_planner::IdleOutcome;
@@ -22,12 +21,6 @@ enum Step {
     },
     ShortRs {
         pages: u32,
-        /// The head's whole ask, the free slots it will take included: what
-        /// a shared pool's segment walker grows for. The free slots are no
-        /// one's yet, so a shortfall alone would under-count the demand by
-        /// them, and a pool whose free slots fall just short of a head
-        /// would never be asked to grow.
-        ask: RsUnits,
         fund_by_eviction: bool,
         /// Pages gathered past the head's own kv need.
         surplus: u32,
@@ -43,16 +36,6 @@ enum Step {
         key: EntryKey,
         pid: ProcessId,
     },
-    /// The head is a restore whose role slots found no room, and nothing
-    /// else will free any: a resident process is evicted for it.
-    /// The head restore's role slots are short of `need`, `(run, pieces)`
-    /// runs of whole chunks.
-    /// Room is made for it only where `fund` (the fleet stalled or
-    /// waiting at binds); free runs of its need send it again either way.
-    EvictForRoles {
-        need: (u32, u32),
-        fund: bool,
-    },
     /// The head is a restore of a process a bind short of guest-state
     /// room suspended, its kv gathered: it waits for the room that bind
     /// asks as the bind would ([`Self::BindRoom`]).
@@ -60,14 +43,12 @@ enum Step {
         key: EntryKey,
         need: PendingBind,
     },
-    /// The head is a bind short of device room for its guest state, or a
-    /// rung raise short of room (`rise`, its rung's tokens).
+    /// The head is a bind short of device room for its guest state.
     BindRoom {
         key: EntryKey,
         run: u32,
         pieces: u32,
         singles: u32,
-        rise: Option<u32>,
     },
     Release(DevicePageReservation),
     /// Nothing to do this pass, and why (recorded as the pass's end).
@@ -146,7 +127,6 @@ impl ResidencyPlanner {
             return;
         }
         self.stats.plan_passes.fetch_add(1, Ordering::Relaxed);
-        self.waited.fetch_or(self.demand_waits(), Ordering::AcqRel);
         self.pass_landed.store(
             self.stats.fires_landed.load(Ordering::Acquire),
             Ordering::Release,
@@ -164,67 +144,45 @@ impl ResidencyPlanner {
             .returns
             .wake_cause
             .swap(super::grant::WAKE_CALL, Ordering::AcqRel);
-        let on_grow = loop {
+        loop {
             self.returns.planning.store(true, Ordering::Release);
             self.returns.plan_begins();
             self.swap_bound.store(false, Ordering::Release);
-            let steps = crate::rt::Instant::now();
-            let on_grow = loop {
+            loop {
                 let seen = self.returns.epoch();
-                let on_grow = self.plan_once();
+                self.plan_once();
                 if self.returns.epoch() == seen {
-                    break on_grow;
+                    break;
                 }
-            };
-            self.phase_took(0, steps);
-            let wants = crate::rt::Instant::now();
+            }
             self.publish_wants();
             self.returns.planning.store(false, Ordering::Release);
-            self.phase_took(1, wants);
             // Room that came free while the pass ran (its signal woke no one
             // then) and meets what the head lacks now: planned on at once.
             if self.returns.waiters.load(Ordering::Acquire) == 0
                 || !(self.returns.freed_since_plan() && self.wants_met_now())
             {
-                break on_grow;
+                break;
             }
-        };
+        }
         // A head left stuck is passed over and the pass planned on for the
         // waiters behind it, until one moves or none is left
         // ([`Self::stuck_head`]); the stall dump then reads the queue's
         // true head.
-        let mut on_grow = on_grow;
         let mut passed = false;
-        while !on_grow && let Some(stuck) = self.stuck_head() {
+        while let Some(stuck) = self.stuck_head() {
             if self.refuse_snapshot(stuck.0) {
-                on_grow = self.plan_once();
+                self.plan_once();
                 continue;
             }
             self.with_inner(|inner| inner.passed.push(stuck));
             passed = true;
-            on_grow = self.plan_once();
+            self.plan_once();
         }
         if passed {
             self.with_inner(|inner| inner.passed.clear());
             self.publish_wants();
         }
-        // A landing wakes the walk before the pass that serves its waiters:
-        // looked at then alone, a raise that waits behind every demand would
-        // find one waiting each time.
-        let waits = self.demand_waits();
-        if self.waited.swap(waits, Ordering::AcqRel) && !waits {
-            self.port.demand_over();
-        }
-        let rest = crate::rt::Instant::now();
-        // The waiters parked behind a grow the walk was promised, now.
-        let parked = if on_grow {
-            self.with_inner(|inner| inner.queue.values().filter(|w| w.is_unmet()).count())
-        } else {
-            0
-        };
-        self.stats
-            .grow_parked
-            .store(parked as u64, Ordering::Relaxed);
         // A force spans the one pass after the stall that set it: one this
         // pass did not take (it ended before its eviction step, or on
         // something in flight) is stale, read later beside evictions and
@@ -232,26 +190,16 @@ impl ResidencyPlanner {
         self.force_moves.store(false, Ordering::Release);
         // Stuck as it began, its head is said: only where a head was passed
         // over (every head after it found stuck too, or moved) can one be.
-        if !on_grow && passed {
+        if passed {
             self.dump_stall();
         }
         self.ask_device_again();
         // A waiter served or gone lacks nothing now.
         self.report_short();
         self.say_long_waits(cause);
-        self.phase_took(2, rest);
         // Ended where it began, it took no step: settled until an event.
         let ended = self.generation();
         *self.settled_at.lock() = (ended == generation).then_some(ended);
-    }
-
-    fn phase_took(&self, phase: usize, since: crate::rt::Instant) {
-        if let Some(total) = self.stats.plan_phase_us.get(phase) {
-            total.fetch_add(
-                u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-        }
     }
 
     /// Passes that built the occupancy map, their total microseconds, and
@@ -297,19 +245,6 @@ impl ResidencyPlanner {
         )
     }
 
-    /// Restores refused again on the room their last refusal left.
-    #[must_use]
-    pub fn refusal_repeats(&self) -> u64 {
-        self.stats.refusal_repeats.load(Ordering::Relaxed)
-    }
-
-    /// A pass's time by phase, in total microseconds: its steps, the wants
-    /// published after them, the rest ([`super::stats::PlannerStats::plan_phase_us`]).
-    #[must_use]
-    pub fn phase_census(&self) -> [u64; 3] {
-        [0, 1, 2].map(|phase| self.stats.plan_phase_us[phase].load(Ordering::Relaxed))
-    }
-
     /// Every opened chunk, by the live slots it holds and the state of the
     /// processes holding them: `firing` / `running` (resident, not queued,
     /// a fire in flight or none), `queued` / `queued-firing` (resident,
@@ -344,8 +279,7 @@ impl ResidencyPlanner {
                 .collect();
             (inner.procs.keys().copied().collect::<Vec<_>>(), class)
         });
-        let mut map = self.occupants(&all);
-        map.merge(self.port.parked_occupants(super::residency_planner::SWEEP));
+        let map = self.occupants(&all);
         let bucket = |slots: u32| match slots {
             0 => "0",
             1 => "1",
@@ -415,46 +349,25 @@ impl ResidencyPlanner {
         self.stats.pass_census()
     }
 
-    /// Frames the scheduler holds out under the fire cap (capped: complete,
-    /// wider than the rung in hand) as the engine's rung gate states them:
-    /// the widest one's rows and the process its raise is funded for.
-    pub(super) fn capped_line(&self) -> String {
-        let (_, engine) = self.port.locus();
-        format!(
-            "rows={} owner={:?}",
-            crate::store::shared::owed_cut_rows(engine),
-            crate::store::shared::owed_by(engine)
-        )
-    }
-
     /// A restore head's whole restore placed by the store's takes
-    /// ([`super::pool::PoolPort::restore_placement`]): its kv pages still to
-    /// gather, its serve's state and its unpark's pieces taken first, its
-    /// pending bind's runs in what they leave. `None` for any other head.
+    /// ([`super::pool::PoolPort::restore_placement`]): its serve's state
+    /// taken first, its pending bind's runs in what they leave. `None` for any other head.
     pub(super) fn head_placement(
         &self,
         head: EntryKey,
         need: &RunNeed,
     ) -> Option<super::pool::RestorePlacement> {
-        let (pid, state, bind, kv) = self.with_inner(|inner| {
-            let waiter = inner
-                .queue
-                .get(&head)
-                .filter(|waiter| matches!(waiter.kind, WaitKind::Restore { .. }))?;
-            let bind = inner
-                .procs
-                .get(&waiter.pid)
-                .and_then(|proc| proc.bind_room)
-                .map(|need| need.entries())
-                .unwrap_or_default();
-            Some((
-                waiter.pid,
-                waiter.rs_need(),
-                bind,
-                inner.restore_kv_missing(head),
-            ))
+        let state = self.with_inner(|inner| {
+            let waiter = inner.queue.get(&head)?;
+            matches!(waiter.kind, WaitKind::Restore { .. }).then(|| waiter.rs_need())
         })?;
-        Some(self.port.restore_placement(pid, need, state, kv, &bind))
+        // Its state is placed first where it fits: asked in the need too, it
+        // was waited for twice, by a head alone on the device. Where it does
+        // not, none of it is, and the need asks for it.
+        let placed = self.port.rs_fits(self.port.rs_stats().0, state);
+        let beside = placed.then(|| self.head_room_within(head, true, false));
+        let need = beside.as_ref().and_then(Option::as_ref).unwrap_or(need);
+        Some(self.port.restore_placement(need, state))
     }
 
     /// Whose the device's kv pages and state units are: every process the
@@ -486,10 +399,16 @@ impl ResidencyPlanner {
         let kv_out = self.port.device_out();
         let idle = self.port.reclaimable_idle();
         let rs_held = self.port.rs_held();
+        let places = crate::store::registry::try_get(model, engine).map(|stores| {
+            crate::store::registry::with_kv_lock(&stores.kv, "planner-open-places", |kv| {
+                kv.open_places()
+            })
+        });
         format!(
             "kv: out={kv_out} resident={kv_resident} not_resident={kv_away} idle={idle} \
-             unnamed={}; state: held=({},{}) resident=({},{}) not_resident=({},{}) unnamed=({},{})",
+             unnamed={} fires: {}; state: held=({},{}) resident=({},{}) not_resident=({},{}) unnamed=({},{})",
             kv_out.saturating_sub(kv_resident + kv_away + idle),
+            places.unwrap_or_default(),
             rs_held.slots,
             rs_held.pages,
             rs_resident.slots,
@@ -556,41 +475,14 @@ impl ResidencyPlanner {
     }
 
     /// The pass ended with the queue's head unserved and nothing in flight
-    /// (no eviction, restore, fire or kill, no parked state moving down, no
-    /// grow promised): only an outside event (an arrival, a departure, room
-    /// given back, a policy answer) plans again, and the engine's stall
-    /// watchdog sees no fire to time. Said once per head and room change,
-    /// with what the head asks, the queue, and, for a head short of whole
-    /// chunks, the pool's own census and the planner's map over every
-    /// process, so a silent scheduler names the head that holds it.
+    /// (no eviction, restore, fire or kill): only an outside event (an
+    /// arrival, a departure, room given back, a policy answer) plans again,
+    /// and the engine's stall watchdog sees no fire to time. Said once per
+    /// head and room change, with what the head asks, the queue, and, for a
+    /// head short of whole chunks, the pool's own census and the planner's
+    /// map over every process, so a silent scheduler names the head that
+    /// holds it.
     pub(super) fn dump_stall(self: &Arc<Self>) {
-        // Room the governor's target holds back is what the head waits on:
-        // the target's rise, an outside event, plans again
-        // ([`Self::target_raised`]). No bug, and no stall.
-        let held_back = self.port.held_back();
-        if held_back > 0 {
-            self.with_inner(|inner| {
-                let Some((key, pid, kind)) = inner
-                    .unmet_head()
-                    .map(|(key, waiter)| (key, waiter.pid, waiter.kind_name()))
-                else {
-                    return;
-                };
-                if inner.nothing_in_flight()
-                    && inner.stall_dumped.is_none_or(|(at, _, _)| at != key)
-                {
-                    inner.stall_dumped = Some((key, 0, crate::rt::Instant::now()));
-                    tracing::info!(
-                        ?key,
-                        %pid,
-                        kind,
-                        held_back,
-                        "planner: the queue's head waits on the governor's target (room it holds back)"
-                    );
-                }
-            });
-            return;
-        }
         let room_changes = self.port.room_changes();
         let gives = self.port.room_gives();
         let stalled = self.with_inner(|inner| {
@@ -601,29 +493,14 @@ impl ResidencyPlanner {
             if waiter.is_snapshot() {
                 return None;
             }
-            // A rung raise taking the room it was served is in flight.
-            // So is a grant or a bind's room served and not yet taken:
-            // its waiter takes it and fires (a head passed over for it,
+            // A grant or a bind's room served and not yet taken is in
+            // flight: its waiter takes it and fires (a head passed over for it,
             // [`Self::stuck_head`]).
             if !inner.no_work_in_progress() {
                 return None;
             }
-            // A compaction on its way moves the head's room as a move does.
-            if self.port.compaction_under_way() {
-                return None;
-            }
             // A process that can fire as it stands gets until the deadline to do so.
             if !inner.stall_expired(waiter) && inner.runnable() {
-                return None;
-            }
-            // A frame held for a raise the walk has since taken (the cap up
-            // to it): its fire goes on the scheduler's next turn, and lands.
-            // Read as nothing in flight, the pass between the raise and that
-            // fire would be a stall (a raise beside a restore waiting on the
-            // raiser's room).
-            let (_, engine) = self.port.locus();
-            let owed = crate::store::shared::owed_cut_rows(engine);
-            if owed > 0 && crate::store::shared::fire_cap(engine) >= owed {
                 return None;
             }
             // Found again: counted each time, said once a head and room
@@ -633,25 +510,11 @@ impl ResidencyPlanner {
             self.stats.stuck_settles.fetch_add(1, Ordering::Relaxed);
             let (pid, kind) = (waiter.pid, waiter.kind_name());
             let pids: Vec<ProcessId> = inner.procs.keys().copied().collect();
-            // What its last unpark refusal said, and what was recorded as
-            // its need: set beside the map, a refusal with fitting runs
-            // standing names the part or shape the map does not count.
+            // What was recorded as its need, set beside the map.
             let refusal = inner.procs.get(&waiter.pid).map(|proc| {
-                format!(
-                    "refused_on_this_pool={} roles_short={:?} bind_room={:?} why={:?} \
-                     refusal_room=(run, free_runs)={:?} free_chunks={:?}",
-                    proc.roles_short_gives == Some(gives),
-                    proc.roles_short.map(|need| (need.run, need.pieces)),
-                    proc.bind_room.map(|need| (need.run, need.pieces)),
-                    proc.roles_short_why,
-                    proc.roles_short_runs,
-                    proc.roles_short_free,
-                )
+                let bind = proc.bind_room.map(|need| (need.run, need.pieces));
+                format!("bind_room={bind:?}")
             });
-            let refused_run = inner
-                .procs
-                .get(&waiter.pid)
-                .and_then(|proc| proc.roles_short_runs.map(|(run, _)| run));
             // Its kv pages still to gather: an allocation's need, and a
             // restore's beside its runs.
             let kv_missing = waiter.kv_need().saturating_sub(inner.accum.len() as u32);
@@ -670,32 +533,10 @@ impl ResidencyPlanner {
             }
             let (plan, blocked) = inner.plan_fields(key);
             Some((
-                key,
-                pid,
-                kind,
-                pids,
-                again,
-                refusal,
-                kv_missing,
-                plan,
-                blocked,
-                refused_run,
-                say,
+                key, pid, kind, pids, again, refusal, kv_missing, plan, blocked, say,
             ))
         });
-        let Some((
-            key,
-            pid,
-            kind,
-            pids,
-            again,
-            refusal,
-            kv_missing,
-            plan,
-            blocked,
-            refused_run,
-            say,
-        )) = stalled
+        let Some((key, pid, kind, pids, again, refusal, kv_missing, plan, blocked, say)) = stalled
         else {
             return;
         };
@@ -725,8 +566,7 @@ impl ResidencyPlanner {
         self.stats.stall_dumps.fetch_add(1, Ordering::Relaxed);
         let (free, total) = self.port.device_stats();
         // A head short of kv reads the map at runs of one chunk: what holds
-        // the chunks it could take, parked state lying on the device among
-        // it (a no-host pool's parked-in-place sets).
+        // the chunks it could take.
         let run = need
             .as_ref()
             .and_then(RunNeed::longest)
@@ -743,7 +583,6 @@ impl ResidencyPlanner {
             })
             .unwrap_or(pids);
         let mut map = self.occupants(&pids);
-        map.merge(self.parked_map(pid));
         // The moves the whole need takes, every length laid together (the
         // map's own line reads one run of the longest length alone), a
         // restore's own takes placed first by the store's takes, as the
@@ -761,10 +600,6 @@ impl ResidencyPlanner {
         let need_moves = short
             .as_ref()
             .map(|short| map.cheapest_need(short).map(|pids| pids.len()));
-        // The map's figure for the room the refusal read, at its run: the
-        // map's free runs once the head's own takes are laid, and its free
-        // chunks, beside the refusal's own.
-        let map_room = refused_run.map(|run| (run, map.free_runs(run), map.free.len()));
         let held_by = self.held_by_state();
         let store = self.store_holders();
         let (map, census) = (map.explain(run), self.port.chunk_census(run));
@@ -779,16 +614,13 @@ impl ResidencyPlanner {
                 need = ?need,
                 short = ?short,
                 own_opened = ?placement.as_ref().map(|placement| placement.opened.len()),
-                bind_free_runs_after_own = ?placement.as_ref().and_then(|placement| placement.bind_free_runs),
                 kv_missing,
                 kv_chunks = kv_missing.div_ceil(self.port.chunks_as_pages(1).max(1)),
                 again,
                 refusal = %refusal.unwrap_or_default(),
-                map_room_at_refused_run = ?map_room,
                 ?need_moves,
                 %plan,
                 %blocked,
-                capped = %self.capped_line(),
                 passes = ?self.pass_census(),
                 skipped_wakes = self.stats.skipped_wakes.load(Ordering::Relaxed),
                 map_cache_hits = self.stats.map_cache_hits.load(Ordering::Relaxed),
@@ -879,12 +711,13 @@ impl ResidencyPlanner {
         };
         let (model, engine) = self.port.locus();
         let holds = super::holdings::held_page_count(pid, model, engine) > 0
-            || !super::holdings::held_rs_units(pid, model, engine).is_zero()
-            || self.port.holds_device_room(pid);
+            || !super::holdings::held_rs_units(pid, model, engine).is_zero();
         if !expired && (!holds || !self.alone_on_device(pid)) {
             return;
         }
-        if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
+        // Pages on their way back are no room yet: whatever brings them wakes
+        // the planner, and here nothing is in flight to bring any.
+        if self.reclaim_idle_once(short) == IdleOutcome::Freed {
             self.poke();
             return;
         }
@@ -920,14 +753,25 @@ impl ResidencyPlanner {
                     .map(|waiter| (waiter.kv_need(), waiter.rs_need()))
             })
             .unwrap_or_default();
-        let cause = super::StarveCause::CannotFreeRoom;
-        let error = super::PlannerError::Starved {
+        // Others to wait for are named only where there are any, or where
+        // another program may let go of the device's memory.
+        let alone = self.with_inner(|inner| {
+            (inner.procs.iter()).all(|(&other, proc)| other == pid || proc.holder)
+        });
+        let cause = if alone && !self.port.device_refuses() {
+            super::StarveCause::AloneNoRoom
+        } else {
+            super::StarveCause::CannotFreeRoom
+        };
+        let starved = super::PlannerError::Starved {
             need,
             free,
             total,
             cause,
             state: (!rs_free.covers(rs)).then_some((rs, rs_free, rs_total)),
         };
+        // Told that it never fits only where it is past all the pool holds.
+        let error = self.never_fits(key).unwrap_or(starved);
         if self.port.room_changes() != room_changes {
             self.poke();
             return;
@@ -948,36 +792,39 @@ impl ResidencyPlanner {
         );
     }
 
-    /// The governor's target rose past what the pool maps: a commit can
-    /// come where none could, room no event of the pool's own has told
-    /// yet. Waiters plan again on it, or processes parked on room it brings
-    /// are never planned.
-    pub fn target_raised(self: &Arc<Self>) {
-        if self.returns.waiters.load(Ordering::Acquire) != 0 {
-            tracing::debug!("target raised: a commit can come");
-            self.poke();
+    /// Cache let go (0) or pages packed (1) once for head `key`, short of whole
+    /// chunks: counted until it is served, in this pass or a later one.
+    fn note_made(&self, key: EntryKey, what: usize) {
+        let mut made = self.made.lock();
+        if made.0 != Some(key) {
+            *made = (Some(key), [0; 2]);
         }
+        made.1[what] += 1;
     }
 
-    /// The segment walk made no grow it promised: the plan this wakes goes
-    /// on past the grow, to demote, sweep and evict, on this event alone.
-    pub fn no_grow(self: &Arc<Self>) {
-        self.stats.no_grows.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!("no grow: the walk mapped nothing it promised");
-        self.no_grow.store(true, Ordering::Release);
-        self.poke();
-    }
-
-    /// Asks the pool to grow by `need`, unless the walk said this plan no
-    /// grow is coming (`skip`): true where the plan waits on the grow, which
-    /// `pages_freed` (a segment mapped) or [`Self::no_grow`] ends.
-    fn wait_on_grow(&self, skip: bool, need: Demand) -> bool {
-        if skip || !self.port.grow(need) {
-            return false;
+    /// Says that head `key` has its whole chunks by cache let go and pages
+    /// packed for it.
+    fn say_made_room(&self, key: EntryKey) {
+        let [dropped, packed] = {
+            let mut made = self.made.lock();
+            if made.0 != Some(key) {
+                return;
+            }
+            std::mem::take(&mut *made).1
+        };
+        let waiter = self.with_inner(|inner| {
+            let waiter = inner.queue.get(&key)?;
+            Some((waiter.pid, waiter.kind_name()))
+        });
+        if let Some((pid, kind)) = waiter {
+            tracing::info!(
+                %pid,
+                kind,
+                dropped,
+                packed,
+                "planner: whole chunks made for a waiting head: idle cache let go, pages packed"
+            );
         }
-        self.stats.grow_waits.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!("plan waits on a grow kv={} rs={:?}", need.kv_pages, need.rs);
-        true
     }
 
     /// The whole chunks an ask of `chunks` is short of: one at least, where
@@ -986,28 +833,25 @@ impl ResidencyPlanner {
         chunks.saturating_sub(self.port.free_chunks()).max(1)
     }
 
-    /// One pass over the queue's heads; true where it ends waiting on a
-    /// grow. Heads passed over this pass ([`Self::stuck_head`]) stay passed
-    /// until [`Self::plan`] clears them.
-    pub(super) fn plan_once(self: &Arc<Self>) -> bool {
-        self.plan_heads()
+    /// One pass over the queue's heads. Heads passed over this pass
+    /// ([`Self::stuck_head`]) stay passed until [`Self::plan`] clears them.
+    pub(super) fn plan_once(self: &Arc<Self>) {
+        self.plan_heads();
     }
 
     /// The queue's head left stuck as a pass settles: no move named for it,
-    /// nothing in flight, no parked state or idle cache moving down, no
-    /// tails being swept, no grant or raise served and not yet taken, no
-    /// compaction on its way. [`Self::plan`] passes such a head over for
-    /// the rest of the pass and plans the next waiter, so one behind it
-    /// that can go does (a decoder's page served from pages free, a restore
-    /// whose room below the head's moves need); each heads the next pass
-    /// again, planned first on whatever came back. Held at the stuck head,
-    /// nothing would move and nothing come that could move it (a bind
-    /// short of chunks only a full disk could empty, decoders behind it
-    /// that free pages would serve, nothing in flight). Read once a pass
-    /// where the stall dump read its head before: a firing fleet's pass
-    /// pays nothing more.
+    /// nothing in flight, no grant served and not yet taken. [`Self::plan`]
+    /// passes such a head over for the rest of the pass and plans the next
+    /// waiter, so one behind it that can go does (a decoder's page served
+    /// from pages free, a restore whose room below the head's moves need);
+    /// each heads the next pass again, planned first on whatever came back.
+    /// Held at the stuck head, nothing would move and nothing come that
+    /// could move it (a bind short of chunks only a full disk could empty,
+    /// decoders behind it that free pages would serve, nothing in flight).
+    /// Read once a pass where the stall dump read its head before: a firing
+    /// fleet's pass pays nothing more.
     pub(super) fn stuck_head(&self) -> Option<(EntryKey, ProcessId)> {
-        let stuck = self.with_inner(|inner| {
+        self.with_inner(|inner| {
             let Some((key, waiter)) = inner.unmet_head() else {
                 // No head at all (none passed over): none to say again.
                 if inner.passed.is_empty() {
@@ -1016,25 +860,16 @@ impl ResidencyPlanner {
                 return None;
             };
             let pid = waiter.pid;
-            (inner.nothing_in_flight()
-                && inner.parked_moving.is_empty()
-                && !inner.queue.values().any(Waiter::rise_untaken)
-                && !inner.queue.values().any(Waiter::untaken))
-            .then_some((key, pid))
-        })?;
-        (!self.demoting.load(Ordering::Acquire)
-            && !self.sweeping.load(Ordering::Acquire)
-            && !self.port.compaction_under_way())
-        .then_some(stuck)
+            (inner.nothing_in_flight() && !inner.queue.values().any(Waiter::untaken))
+                .then_some((key, pid))
+        })
     }
 
-    fn plan_heads(self: &Arc<Self>) -> bool {
+    fn plan_heads(self: &Arc<Self>) {
         if self.pause_due.swap(false, Ordering::AcqRel) {
             self.pause_held();
         }
         self.reseat_released();
-        // Taken once a pass: every grow step of this pass goes on past it.
-        let no_grow = self.no_grow.swap(false, Ordering::AcqRel);
         // The head restore whose pending bind's room was seen free this
         // pass: what it asks past its kv stands.
         let mut room_stood: Option<EntryKey> = None;
@@ -1042,24 +877,10 @@ impl ResidencyPlanner {
             // Each step reads the head's need afresh (the cache spans one
             // step's reads: its own, the map's, the eviction's).
             *self.need_cache.lock() = None;
-            let (rs_free, rs_total) = self.port.rs_stats();
-            let rs_growth = self.rs_growth();
+            let (rs_free, _) = self.port.rs_stats();
             // What the device has free past the pages the head gathered:
             // room a restore may take.
             let step = self.with_inner(|inner| {
-                // A rung raise served and not yet taken holds the queue:
-                // the room it was funded is its, and its leaving plans
-                // again.
-                if inner.queue.values().any(Waiter::rise_untaken) {
-                    return Step::Done("a rung raise served and not yet taken holds the queue");
-                }
-                // A list compaction moves pages of the processes it names,
-                // running and parked: nothing is served or moved until it
-                // lands (a restore of one, a move of its parked state), and
-                // its landing plans again.
-                if inner.relocating.is_some() {
-                    return Step::Done("a list compaction is on its way");
-                }
                 let Some((key, waiter)) = inner.unmet_head() else {
                     if inner.accum.len() > 0 && inner.queue.is_empty() {
                         let stranded = std::mem::take(&mut inner.accum);
@@ -1071,7 +892,6 @@ impl ResidencyPlanner {
                     run,
                     pieces,
                     singles,
-                    rise,
                     ..
                 } = waiter.kind
                 {
@@ -1080,7 +900,6 @@ impl ResidencyPlanner {
                         run,
                         pieces,
                         singles,
-                        rise,
                     };
                 }
                 let is_restore = matches!(waiter.kind, WaitKind::Restore { .. });
@@ -1101,11 +920,6 @@ impl ResidencyPlanner {
                     return Step::Release(inner.accum.donate(spare));
                 }
                 let pid = waiter.pid;
-                // Its parked state is on its way down a tier: restored now,
-                // it would miss the items moving. The landing pokes.
-                if is_restore && inner.parked_moving.contains(&pid) {
-                    return Step::Done("its parked state moves down a tier: restored once it lands");
-                }
                 let demand = match &waiter.kind {
                     WaitKind::Allocation { demand, .. } => Some(*demand),
                     WaitKind::Restore { .. } | WaitKind::BindRoom { .. } => None,
@@ -1121,13 +935,11 @@ impl ResidencyPlanner {
                 // rs slots are taken whole when the head is served; a short
                 // pool is funded as paged pages are, by suspending holders.
                 let need = waiter.rs_need();
-                let seated = need.add(inner.seating_reserve(pid, rs_growth, need, rs_total));
-                let chunks = self.port.rs_short_chunks(seated);
-                if !rs_free.covers(seated) || chunks > 0 {
+                let chunks = self.port.rs_short_chunks(need);
+                if !rs_free.covers(need) || chunks > 0 {
                     return Step::ShortRs {
-                        pages: self.port.rs_as_pages(seated.sub(rs_free))
+                        pages: self.port.rs_as_pages(need.sub(rs_free))
                             .max(self.port.chunks_as_pages(chunks)),
-                        ask: seated,
                         fund_by_eviction: !is_restore || inner.nothing_in_flight(),
                         surplus: (inner.accum.len() as u32).saturating_sub(waiter.kv_need()),
                     };
@@ -1168,7 +980,6 @@ impl ResidencyPlanner {
                                         run,
                                         pieces,
                                         singles,
-                                        rise: None,
                                     }),
                                     _ => None,
                                 })
@@ -1203,12 +1014,13 @@ impl ResidencyPlanner {
                         Some(need) if room_stood != Some(key) => {
                             Step::RestoreBindRoom { key, need }
                         }
-                        _ => match inner.restore_gate(pid) {
-                            RestoreGate::Serve => Step::ServeRestore { key, pid },
-                            RestoreGate::Evict { need, fund } => {
-                                Step::EvictForRoles { need, fund }
-                            }
-                        },
+                        // Its kv gathered (the step before), its rs and its
+                        // bind's runs standing: it goes, fires in flight or
+                        // none, every one it holds at once.
+                        _ => {
+                            inner.completion_credit = inner.completion_credit.saturating_sub(1);
+                            Step::ServeRestore { key, pid }
+                        }
                     },
                 }
             });
@@ -1216,62 +1028,21 @@ impl ResidencyPlanner {
                 // Every pass that stops says where, for the stall line.
                 Step::Done(ended) => {
                     self.plan_stopped(ended);
-                    return false;
+                    return;
                 }
                 Step::BindRoom {
                     key,
                     run,
                     pieces,
                     singles,
-                    rise,
                 } => {
-                    // A rung raise asks what its raise lacks now, as a run
-                    // of one chunk a piece: the chunks free now and those
-                    // to empty, funded from here exactly as a bind's runs
-                    // (idle cache, a grow, parked state down a tier, then
-                    // the chunk map's occupants under the key rule). One
-                    // that fits, or never will, is served: its waiter
-                    // takes the raise or refuses it by name.
-                    let (run, pieces) = match rise {
-                        None => (run, pieces),
-                        Some(rung) => match self
-                            .with_inner(|inner| inner.queue.get(&key).map(|waiter| waiter.pid))
-                            .map_or(super::pool::RiseRoom::Fits, |pid| {
-                                self.port.rise_room(pid, rung)
-                            }) {
-                            super::pool::RiseRoom::Short { pieces } => {
-                                let pages = self.port.chunks_as_pages(pieces);
-                                self.with_inner(|inner| {
-                                    if let Some(Waiter {
-                                        kind:
-                                            WaitKind::BindRoom {
-                                                pieces: asked,
-                                                pages: room,
-                                                ..
-                                            },
-                                        ..
-                                    }) = inner.queue.get_mut(&key)
-                                    {
-                                        *asked = pieces;
-                                        *room = pages;
-                                    }
-                                });
-                                (1, pieces)
-                            }
-                            super::pool::RiseRoom::Fits | super::pool::RiseRoom::Past { .. } => {
-                                self.serve_bind_room(key);
-                                continue;
-                            }
-                        },
-                    };
                     // Its runs stand free, and its single chunks beside
                     // them: the bind takes them, unless the capacity gate
                     // holds its fresh state. Served there, its take was
                     // held, it asked again and was served at once, a spin
                     // in one step: it waits for the gate, which moves as
                     // those ahead of it finish.
-                    if rise.is_none()
-                        && !self.bind_refused_here(key, run)
+                    if !self.bind_refused_here(key, run)
                         && self.port.guest_room_free(run, pieces)
                         && (singles == 0
                             || self.port.guest_room_free(
@@ -1279,6 +1050,7 @@ impl ResidencyPlanner {
                                 run.saturating_mul(pieces).saturating_add(singles),
                             ))
                     {
+                        self.say_made_room(key);
                         self.serve_bind_room(key);
                         continue;
                     }
@@ -1288,57 +1060,36 @@ impl ResidencyPlanner {
                     // allocation: a bind is new demand, not a restore, and
                     // it is funded whether or not the fleet has stalled (a
                     // fleet that keeps decoding never stalls, and the bind
-                    // waited behind it for good). Idle cache its tiers let
-                    // below the device moves down before any is dropped.
-                    if self.demote_idle_for(
-                        self.port.chunks_as_pages(run.saturating_mul(pieces)),
-                        self.chunks_short(run.saturating_mul(pieces).saturating_add(singles)),
-                    ) {
-                        self.plan_stopped("short of runs: idle cache moves down");
-                        return false;
+                    // waited behind it for good).
+                    // A page held in each of many chunks keeps them all from
+                    // it, however much cache goes from beside: laid together
+                    // first, where the shard packs, as for state.
+                    if self.port.pack_kv() > 0 {
+                        self.note_made(key, 1);
+                        continue;
                     }
-                    let short = IdleShort {
-                        kv_pages: self.port.chunks_as_pages(run.saturating_mul(pieces)),
-                        rs: true,
-                        chunks: self
-                            .chunks_short(run.saturating_mul(pieces).saturating_add(singles)),
-                    };
-                    match self.reclaim_idle_once(short) {
+                    let chunks =
+                        self.chunks_short(run.saturating_mul(pieces).saturating_add(singles));
+                    let asks = self.idle_for_chunks(chunks, run.saturating_mul(pieces), false);
+                    let reclaimed = asks.map_or(IdleOutcome::Nothing, |kv_pages| {
+                        self.reclaim_idle_once(IdleShort {
+                            kv_pages,
+                            rs: true,
+                            chunks,
+                        })
+                    });
+                    match reclaimed {
                         IdleOutcome::Freed => {
+                            self.note_made(key, 0);
                             continue;
                         }
                         IdleOutcome::Returning => {
                             self.plan_stopped(
                                 "bind room: reclaimed pages return as their fires retire",
                             );
-                            return false;
-                        }
-                        IdleOutcome::Nothing if self.idle_out(key) => {
-                            continue;
+                            return;
                         }
                         IdleOutcome::Nothing => {}
-                    }
-                    if self.sweep_stranded(u32::MAX, false) {
-                        continue;
-                    }
-                    // A grow the walk will make holds its runs: it waits on
-                    // that, moving no one. Only where none is coming (the
-                    // governor's target reached) are residents moved.
-                    let need = Demand {
-                        kv_pages: self
-                            .port
-                            .chunks_as_pages(run.saturating_mul(pieces).saturating_add(singles)),
-                        rs: RsUnits::default(),
-                    };
-                    if self.wait_on_grow(no_grow, need) {
-                        self.plan_stopped("bind room: waits on a grow the walk makes");
-                        return true;
-                    }
-                    // Parked state lying on the device moves down a tier
-                    // before any resident does.
-                    if self.park_down_for(&RunNeed::of([(run, pieces), (1, singles)])) {
-                        self.plan_stopped("bind room: parked state moves down");
-                        return false;
                     }
                     true
                 }
@@ -1347,13 +1098,7 @@ impl ResidencyPlanner {
                     // runs stand free past its gathered kv, else idle cache
                     // first, then, the fleet stalled, a resident parked
                     // for it by the planner's victim choice.
-                    // Its restore retakes its own parked guest state first:
-                    // the runs must stand beside that
-                    // ([`super::pool::PoolPort::room_beside_own`]), read
-                    // from the pool as it is, never from room given back
-                    // since its park (nothing gives any once the fleet
-                    // waits on this head). And one such
-                    // restore at a time ([`Inner::bind_restoring`]).
+                    // One such restore at a time ([`Inner::bind_restoring`]).
                     let (pid, other_restoring) = self.with_inner(|inner| {
                         let pid = inner.queue.get(&key).map(|waiter| waiter.pid);
                         (
@@ -1368,88 +1113,50 @@ impl ResidencyPlanner {
                         !other_restoring,
                         "selected only with no other restoring that can still fire"
                     );
-                    // The one placement its restore is sent on: its serve's
-                    // state, every piece of its unpark, then the bind's runs
-                    // ([`super::pool::PoolPort::restore_stands`]). Read
-                    // beside its dead parts alone, the bind stood here while
-                    // the restore's own check, after its unpark took its live
-                    // parts and its runs of two, would not: sent, refused
-                    // (PendingBindShort), sent again.
-                    // Sent only with that room held for it: the takes'
-                    // own placement reserves its unpark's pieces and its
-                    // bind's runs at once ([`super::pool::PoolPort::reserve_restore`]),
-                    // closed to every other take until they land. A take
-                    // that raced the read (a resident's growth) leaves it
-                    // unheld: it waits, funded on the room as it now is.
-                    // Sent unheld, a restore served after it took its runs,
-                    // and its bind came back short and suspended it again
-                    // (field seed 934).
+                    // Sent once its serve's state and the bind's runs stand
+                    // together ([`super::pool::PoolPort::restore_placement`]).
                     let whole = self.head_room(key).unwrap_or_else(|| need.runs());
                     if pid.is_some_and(|pid| {
-                        !self.no_more_room_than_refused(pid)
-                            && (self
-                                .head_placement(key, &whole)
-                                .is_some_and(|placement| placement.stands())
-                                || self.take_send_regardless(pid))
-                            && self.port.reserve_restore(pid, &need.entries()) != Some(false)
+                        self.head_placement(key, &whole)
+                            .is_some_and(|placement| placement.stands())
+                            || self.take_send_regardless(pid)
                     }) {
+                        self.say_made_room(key);
                         self.plan_stopped("bind-suspended restore sent: its placement stands");
                         room_stood = Some(key);
                         continue;
                     }
-                    if self.demote_idle_for(
-                        self.port
-                            .chunks_as_pages(need.run.saturating_mul(need.pieces)),
-                        self.chunks_short(
-                            need.run
-                                .saturating_mul(need.pieces)
-                                .saturating_add(need.singles),
-                        ),
-                    ) {
-                        self.plan_stopped("bind short of runs: idle cache moves down");
-                        return false;
+                    // A page held in each of many chunks keeps them all from
+                    // it, however much cache goes from beside: laid together
+                    // first, where the shard packs, as for state.
+                    if self.port.pack_kv() > 0 {
+                        self.note_made(key, 1);
+                        continue;
                     }
-                    let short = IdleShort {
-                        kv_pages: self
-                            .port
-                            .chunks_as_pages(need.run.saturating_mul(need.pieces)),
-                        rs: true,
-                        chunks: self.chunks_short(
-                            need.run
-                                .saturating_mul(need.pieces)
-                                .saturating_add(need.singles),
-                        ),
-                    };
-                    match self.reclaim_idle_once(short) {
+                    let chunks = self.chunks_short(
+                        need.run
+                            .saturating_mul(need.pieces)
+                            .saturating_add(need.singles),
+                    );
+                    let asks =
+                        self.idle_for_chunks(chunks, need.run.saturating_mul(need.pieces), true);
+                    let reclaimed = asks.map_or(IdleOutcome::Nothing, |kv_pages| {
+                        self.reclaim_idle_once(IdleShort {
+                            kv_pages,
+                            rs: true,
+                            chunks,
+                        })
+                    });
+                    match reclaimed {
                         IdleOutcome::Freed => {
+                            self.note_made(key, 0);
                             continue;
                         }
                         IdleOutcome::Returning => {
                             self.plan_stopped("bind-suspended restore: reclaimed pages return as their fires retire");
-                            return false;
+                            return;
                         }
                         IdleOutcome::Nothing => {}
-                    }
-                    if self.sweep_stranded(u32::MAX, false) {
-                        continue;
-                    }
-                    // Parked state lying on the device moves down a tier for
-                    // it, no one running on it (else, every Instance chunk
-                    // held by parked processes' role slots, the
-                    // bind-suspended head's runs are never funded): the
-                    // bind's runs beside its own retake ([`Self::beside_own`]).
-                    let room = match pid {
-                        Some(pid) => {
-                            let mut room = self.beside_own(pid, (need.run, need.pieces));
-                            room.add(1, need.singles);
-                            room
-                        }
-                        None => need.runs(),
-                    }
-                    .within(self.port.state_chunks(), Some((need.run, need.pieces)));
-                    if self.park_down_for(&room) {
-                        self.plan_stopped("bind-suspended restore: parked state moves down");
-                        return false;
                     }
                     // Funded once nothing in flight can free room
                     // ([`Inner::nothing_in_flight`]).
@@ -1457,164 +1164,8 @@ impl ResidencyPlanner {
                         self.plan_stopped(
                             "bind-suspended restore: something in flight, not funded",
                         );
-                        return false;
+                        return;
                     }
-                    true
-                }
-                Step::EvictForRoles {
-                    need: (run, pieces),
-                    fund,
-                } => {
-                    // What the restore's step takes, as the map and the
-                    // census read it ([`Self::head_room`]).
-                    // Every run length its unpark lays, each counted apart;
-                    // its refusal's own length is `run` (the gate's need).
-                    let room = self
-                        .with_inner(|inner| inner.unmet_head().map(|(key, _)| key))
-                        .and_then(|key| self.head_room(key))
-                        .unwrap_or_else(|| RunNeed::one(run, pieces));
-                    // Its runs stand free (a completion or a commit gave
-                    // them back): it goes again, once a need. Short again
-                    // with the same need, the need understates its unpark
-                    // (free runs of it stand, every unpark comes back short,
-                    // and nothing is reclaimed or moved); then room is made
-                    // for it.
-                    // Understated (refused while runs of its need stood), it
-                    // goes again only once the pool holds more of them than
-                    // its refusal saw: never twice on the same runs (the
-                    // livelock), and on a change a quiescent pool shows (no
-                    // completion needed: with nothing firing, the head would
-                    // be held for good).
-                    let free_runs = self.port.guest_free_runs(run);
-                    let understated = self.with_inner(|inner| {
-                        inner.unmet_head().is_some_and(|(_, waiter)| {
-                            inner.procs.get(&waiter.pid).is_some_and(|proc| {
-                                proc.roles_free_short.is_some_and(|(short, _)| short == run)
-                                    && free_runs <= proc.roles_free_short_at
-                            })
-                        })
-                    });
-                    // A plain short head goes again on runs that stand only
-                    // once more runs of its need's length stand than its
-                    // refusal saw: never on the same room twice. Room a
-                    // refused restore took and gave back is no more room.
-                    // Read at the length its refusal named, in the room
-                    // the refusal read.
-                    // And only once room was given back since it was
-                    // refused ([`Self::no_more_room_than_refused`]):
-                    // runs fluctuating with a decoding fleet's takes would
-                    // send it again and again, each unpark short of a chunk.
-                    // One placement decides: the store's own, its serve's
-                    // state laid first ([`super::pool::PoolPort::guest_need_free`]). It
-                    // goes again where that stands now, unless it stood as
-                    // the refusal left the pool too (it read a room the
-                    // unpark did not): then only once more chunks stand
-                    // free than the refusal left
-                    // ([`super::proc::Proc::roles_short_stood`]).
-                    let (head_key, stood_at, free_left) = self.with_inner(|inner| {
-                        inner
-                            .unmet_head()
-                            .map(|(key, waiter)| {
-                                let proc = inner.procs.get(&waiter.pid);
-                                (
-                                    Some(key),
-                                    proc.and_then(|proc| proc.roles_short_stood),
-                                    proc.and_then(|proc| proc.roles_short_free),
-                                )
-                            })
-                            .unwrap_or_default()
-                    });
-                    // Never on the room its last refusal was taken in.
-                    let _ = stood_at;
-                    let _ = free_left;
-                    let moved = self
-                        .with_inner(|inner| inner.unmet_head().map(|(_, waiter)| waiter.pid))
-                        .is_none_or(|pid| !self.no_more_room_than_refused(pid));
-                    if !understated
-                        && moved
-                        && head_key.is_some_and(|key| {
-                            self.head_placement(key, &room)
-                                .is_some_and(|placement| placement.stands())
-                                || self
-                                    .with_inner(|inner| {
-                                        inner.queue.get(&key).map(|waiter| waiter.pid)
-                                    })
-                                    .is_some_and(|pid| self.take_send_regardless(pid))
-                        })
-                    {
-                        self.plan_stopped("restore sent again: its placement stands");
-                        self.with_inner(|inner| {
-                            let pid = inner.unmet_head().map(|(_, waiter)| waiter.pid);
-                            if let Some(proc) = pid.and_then(|pid| inner.procs.get_mut(&pid)) {
-                                proc.roles_free_retry = Some((run, pieces));
-                            }
-                            inner.roles_retry_head();
-                        });
-                        continue;
-                    }
-                    // Not funded yet: it waits for a completion (one that
-                    // frees room pokes the plan, which looks again here).
-                    if !fund {
-                        self.plan_stopped("restore short of runs: something in flight, not funded");
-                        return false;
-                    }
-                    // Idle cache holds chunks too: what its tiers let below
-                    // the device moves down, else one set goes, and the
-                    // restore tries again in what it left, before any
-                    // resident moves for it.
-                    if self.demote_idle_for(
-                        self.port.chunks_as_pages(run.saturating_mul(pieces)),
-                        self.chunks_short(u32::try_from(room.chunks()).unwrap_or(u32::MAX)),
-                    ) {
-                        self.plan_stopped("restore short of runs: idle cache moves down");
-                        return false;
-                    }
-                    let short = IdleShort {
-                        kv_pages: self
-                            .port
-                            .chunks_as_pages(u32::try_from(room.chunks()).unwrap_or(u32::MAX)),
-                        rs: true,
-                        chunks: self.chunks_short(u32::try_from(room.chunks()).unwrap_or(u32::MAX)),
-                    };
-                    match self.reclaim_idle_once(short) {
-                        IdleOutcome::Freed => {
-                            self.with_inner(|inner| inner.roles_retry_head());
-                            continue;
-                        }
-                        IdleOutcome::Returning => {
-                            self.plan_stopped("restore short of runs: reclaimed pages return as their fires retire");
-                            return false;
-                        }
-                        IdleOutcome::Nothing => {}
-                    }
-                    if self.sweep_stranded(u32::MAX, false) {
-                        self.with_inner(|inner| inner.roles_retry_head());
-                        continue;
-                    }
-                    // A grow the walk will make holds its runs: it waits on
-                    // that, moving no one.
-                    let grow = Demand {
-                        kv_pages: self
-                            .port
-                            .chunks_as_pages(u32::try_from(room.chunks()).unwrap_or(u32::MAX)),
-                        rs: RsUnits::default(),
-                    };
-                    if self.wait_on_grow(no_grow, grow) {
-                        self.plan_stopped("restore short of runs: waits on a grow the walk makes");
-                        return true;
-                    }
-                    // Parked state lying on the device (role slots their
-                    // park found no host room for) moves down a tier before
-                    // any resident does: no one runs on it (with the host
-                    // full and every process evicted, the head's runs are
-                    // held by parked role slots, nothing to evict).
-                    if self.park_down_for(&room) {
-                        self.plan_stopped("restore short of runs: parked state moves down");
-                        return false;
-                    }
-                    // Else the occupants of the chunks it could take move
-                    // for it (`plan_eviction`'s chunk branch), under the
-                    // key rule.
                     true
                 }
                 Step::Release(stranded) => {
@@ -1630,23 +1181,7 @@ impl ResidencyPlanner {
                     if self.absorb_free(count) {
                         continue;
                     }
-                    if self.wait_on_grow(
-                        no_grow,
-                        Demand {
-                            kv_pages: count,
-                            rs: RsUnits::default(),
-                        },
-                    ) {
-                        self.plan_stopped("short of kv: waits on a grow the walk makes");
-                        return true;
-                    }
-                    // Idle cache its tiers let below the device moves down
-                    // a tier before any is dropped; what cannot move now is
-                    // dropped, lowest key first.
-                    if self.demote_idle(count) {
-                        self.plan_stopped("short of kv: idle cache moves down");
-                        return false;
-                    }
+                    // Idle cache is dropped, lowest key first.
                     // For the allocations behind the head too: one pass
                     // reclaims for a fleet that asked together.
                     let short = IdleShort {
@@ -1662,19 +1197,14 @@ impl ResidencyPlanner {
                             self.plan_stopped(
                                 "short of kv: reclaimed pages return as their fires retire",
                             );
-                            return false;
+                            return;
                         }
                         IdleOutcome::Nothing => {}
-                    }
-                    if self.sweep_stranded(count, false) {
-                        self.plan_stopped("short of kv: stranded tails swept");
-                        return false;
                     }
                     fund_by_eviction
                 }
                 Step::ShortRs {
                     pages: as_pages,
-                    ask,
                     fund_by_eviction,
                     surplus,
                 } => {
@@ -1704,23 +1234,6 @@ impl ResidencyPlanner {
                     if as_pages > 0 && self.port.pack_kv() > 0 {
                         continue;
                     }
-                    if self.wait_on_grow(
-                        no_grow,
-                        Demand {
-                            kv_pages: 0,
-                            rs: ask,
-                        },
-                    ) {
-                        self.plan_stopped("short of state: waits on a grow the walk makes");
-                        return true;
-                    }
-                    // On a shared pool the chunks idle cache holds open for
-                    // state too: what its tiers let below the device moves
-                    // down a tier before any is dropped.
-                    if as_pages > 0 && self.demote_idle(as_pages) {
-                        self.plan_stopped("short of state: idle cache moves down");
-                        return false;
-                    }
                     let short = IdleShort {
                         kv_pages: as_pages,
                         rs: true,
@@ -1734,34 +1247,17 @@ impl ResidencyPlanner {
                             self.plan_stopped(
                                 "short of state: reclaimed pages return as their fires retire",
                             );
-                            return false;
+                            return;
                         }
                         IdleOutcome::Nothing => {}
                     }
                     if self.reclaim_head_sharing() {
                         continue;
                     }
-                    // And the tails of sets at rest past what their keys
-                    // keep, lowest key first, before any set moves whole
-                    // (its state with it).
-                    if as_pages > 0 && self.sweep_stranded(as_pages, true) {
-                        self.plan_stopped("short of state: stranded tails swept");
-                        return false;
-                    }
                     fund_by_eviction
                 }
                 Step::ServeAllocation { key, demand } => {
                     let Some(rs) = self.reserve_rs_slots(demand.rs) else {
-                        if self.wait_on_grow(
-                            no_grow,
-                            Demand {
-                                kv_pages: 0,
-                                rs: demand.rs,
-                            },
-                        ) {
-                            self.plan_stopped("allocation: waits on a grow for its state");
-                            return true;
-                        }
                         continue;
                     };
                     let outcome = self.with_inner(|inner| {
@@ -1832,16 +1328,6 @@ impl ResidencyPlanner {
                         continue;
                     }
                     let Some(slots) = self.reserve_rs_slots(need.rs) else {
-                        if self.wait_on_grow(
-                            no_grow,
-                            Demand {
-                                kv_pages: 0,
-                                rs: need.rs,
-                            },
-                        ) {
-                            self.plan_stopped("restore: waits on a grow for its state");
-                            return true;
-                        }
                         continue;
                     };
                     let boarded = self.with_inner(|inner| {
@@ -1904,22 +1390,6 @@ impl ResidencyPlanner {
                     });
                     match boarded {
                         Board::Go(pages) => {
-                            // What its placement chose (its unpark's pieces,
-                            // then its pending bind's runs) is held for it
-                            // until its unpark and bind land: no head served
-                            // meanwhile takes it (else its bind's chunk can
-                            // be taken between its serve and its unpark).
-                            let bind = self.with_inner(|inner| {
-                                inner
-                                    .procs
-                                    .get(&pid)
-                                    .and_then(|proc| proc.bind_room)
-                                    .map(|need| need.entries())
-                            });
-                            let held = self
-                                .port
-                                .reserve_restore(pid, bind.as_deref().unwrap_or_default())
-                                == Some(true);
                             // What held it for the head it was moved for, as
                             // that head stood when it went (the hold's terms,
                             // [`super::inner::Inner::unmet_head`]).
@@ -1945,7 +1415,7 @@ impl ResidencyPlanner {
                                     })
                                 })
                                 .flatten();
-                            tracing::debug!(%pid, ?bind, held, ?held_for, "planner: a restore sent, its placement held for it");
+                            tracing::debug!(%pid, ?held_for, "planner: a restore sent");
                             // Said as the pass's end for this head: a restore
                             // refused and queued again showed "ended=none".
                             self.plan_ended(key, "restore sent", false, &[]);
@@ -1963,11 +1433,8 @@ impl ResidencyPlanner {
                 self.plan_eviction();
             } else {
                 self.plan_stopped("restore short of kv: something in flight, not funded");
-                self.stats
-                    .restore_absorb_short
-                    .fetch_add(1, Ordering::Relaxed);
             }
-            return false;
+            return;
         }
     }
 }

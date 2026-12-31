@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `elemwise.rope_axes` in the `interleaved_tiled` form on Metal, in place:
 //! V-JEPA 2's encoder head (three axes of 20 channels of a 64-wide head),
 //! each channel `k` of an axis turning with its neighbour `k ^ 1` at the
@@ -14,11 +12,10 @@ use poem_ir::Dtype;
 
 #[test]
 fn a_tiled_rope_turns_each_channel_at_its_own_angle() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     let (rows, heads, head, block) = (5usize, 2usize, 64usize, 20usize);
     let width = heads * head;

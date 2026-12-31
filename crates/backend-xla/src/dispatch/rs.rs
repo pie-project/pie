@@ -293,7 +293,7 @@ mod tests {
                 })
                 .into();
             let indptr = [0, own[0] as i32, (own[0] + own[1]) as i32];
-            let map = crate::rs::WindowMap::of(&plans, &indptr, 0, PAGE as u32, Some(32)).unwrap();
+            let map = crate::rs::WindowMap::of(&plans, &indptr, 0, PAGE as u32, 32).unwrap();
             let fed: Vec<f32> = (0..2)
                 .flat_map(|lane| (0..own[lane]).map(move |row| (lane, row)))
                 .flat_map(|(lane, row)| (0..width).map(move |c| (lane, row, c)))

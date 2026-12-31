@@ -558,7 +558,8 @@ mod tests {
     #[test]
     fn every_shipped_module_binds_storage_buffers_only() {
         assert!(!backend_gpu::kernels_slang::SPIRV.is_empty());
-        for (key, _, code) in backend_gpu::kernels_slang::SPIRV {
+        for (key, ..) in backend_gpu::kernels_slang::SPIRV {
+            let code = backend_gpu::kernels_slang::spirv(key).expect("a key of the table");
             let words = words(code).unwrap_or_else(|why| panic!("{key}: {why}"));
             declared(&words).unwrap_or_else(|why| panic!("{key}: {why}"));
         }

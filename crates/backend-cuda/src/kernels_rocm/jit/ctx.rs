@@ -237,10 +237,6 @@ pub const NO_REGION: u32 = u32::MAX;
 /// The slab rocBLAS's calls run on ([`Ctx::blas_workspace`]).
 const BLAS_WORKSPACE: &str = "linear.rocblas_workspace";
 
-/// The tickets a stream holds ([`Ctx::tickets`]): every launch that draws
-/// them asks for this many, so one laid slab serves every one.
-pub const TICKETS: u32 = 1 << 16;
-
 #[cfg(feature = "rocm")]
 pub const SHARED_REGION: u32 = u32::MAX - 1;
 

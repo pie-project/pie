@@ -182,20 +182,14 @@ pub struct RoutableWorker {
 pub struct RoutingTable {
     pub epoch: u64,
     pub workers: Vec<RoutableWorker>,
-    /// The gateway that authors the cluster-wide tables (replication): the
-    /// live one with the lowest id. Every gateway runs its cluster policies;
-    /// only this one enacts those tables.
-    #[serde(default)]
-    pub author: Option<GatewayId>,
 }
 
 /// What a worker holds, as it tells the controller's directory: the sealed
 /// pages it gained and lost by key since its last report (all of them when
 /// `full`), the runs it keeps whole from token 0 (gained in full, lost by
-/// their last key), and where it serves its pages' bytes.
+/// their last key).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateReport {
-    pub peer: Option<String>,
     /// Where this worker's peer link listens: other workers send it passes
     /// there.
     #[serde(default)]
@@ -248,8 +242,6 @@ pub struct DirectoryView {
     pub epoch: u64,
     pub groups: Vec<(Key, GroupView)>,
     pub pools: Vec<WorkerId>,
-    /// Where each worker serves its pages' bytes.
-    pub peers: Vec<(WorkerId, String)>,
     /// Where each worker that serves other workers' passes listens
     /// (`offload.listen`).
     pub links: Vec<(WorkerId, String)>,
@@ -335,19 +327,6 @@ pub struct PlacementView {
     pub executors: Vec<WorkerId>,
 }
 
-/// A copy of a group a worker is to take, carried by one gateway: workers
-/// dial gateways, not the controller.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplicateOrder {
-    pub group: String,
-    pub worker: WorkerId,
-    pub keys: Vec<Key>,
-    /// Where a worker that holds it serves its pages.
-    pub from: String,
-    /// The table that wants it, for the log.
-    pub table: String,
-}
-
 /// The cluster's cross-tenant share grants (pie's PLEX extension,
 /// `pie:policy/share-groups`), whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,22 +337,6 @@ pub struct ShareGrants {
     pub groups: Vec<(String, Vec<String>, u64)>,
     /// The tenants of every group without a row, and the grant's id.
     pub default: Option<(Vec<String>, u64)>,
-}
-
-/// Scope of a Tier-1 cluster PLEX `memory-budgets` directive (Rev 7 §4.2).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum BudgetScope {
-    All,
-    Shard(u32),
-    Node(String),
-}
-
-/// Target of a Tier-1 cluster PLEX `memory-budgets` row.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct BudgetTarget {
-    /// Typed prefixed worker id (`"rt:<id>"` or `"pool:<id>"`).
-    pub worker: String,
-    pub scope: BudgetScope,
 }
 
 /// Memory budget directive enacted by Tier-1 cluster PLEX (`memory-budgets`).
@@ -390,7 +353,8 @@ pub struct BudgetDirective {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BudgetDirectives {
     pub version: u64,
-    pub rows: Vec<(BudgetTarget, BudgetDirective)>,
+    /// By typed worker id (`"rt:<id>"` or `"pool:<id>"`).
+    pub rows: Vec<(String, BudgetDirective)>,
     pub default: Option<BudgetDirective>,
 }
 
@@ -410,20 +374,11 @@ pub struct GatewayDecisions {
     /// Processes to end, with the reason: refused at the gate, cancelled
     /// once admitted.
     pub terminated: Vec<(u64, String)>,
-    /// For the gateway that carries worker calls: the copies to ask for.
-    pub replicate: Vec<ReplicateOrder>,
     /// The share grants, for every worker the gateway links.
     pub share: ShareGrants,
     /// Versioned `memory-budgets` directives (fail-closed to static CLI floor when empty/expired).
     #[serde(default)]
     pub budgets: BudgetDirectives,
-}
-
-/// The cluster policy's replication orders targeting one pool, as of `epoch`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolOrders {
-    pub epoch: u64,
-    pub replicate: Vec<ReplicateOrder>,
 }
 
 #[tarpc::service]
@@ -448,17 +403,9 @@ pub trait Control {
 
     async fn watch_gateway(since: u64) -> RoutingTable;
 
-    /// Replication orders for `pool` once their epoch is past `since`; long-polled.
-    async fn watch_pool(id: PoolId, since: u64) -> PoolOrders;
-
     /// What `worker` (or a pool under `WorkerId(pool_id.0)`) holds, gained and
     /// lost since its last report: the directory's one input.
     async fn report_state(worker: WorkerId, report: StateReport);
-
-    /// The workers other than `asker`, reachable by their peers, that hold a
-    /// run of `keys` from the first: id, address and run length, longest
-    /// first.
-    async fn locate(asker: WorkerId, keys: Vec<Key>) -> Vec<(WorkerId, String, u32)>;
 
     /// Where `worker`'s peer link listens.
     async fn link(worker: WorkerId) -> Option<String>;

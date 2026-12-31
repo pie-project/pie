@@ -40,3 +40,6 @@ pie_server_send_frame(server, session, frame, len, &error);
 pie_server_recv_frames(server, session, 5000, 64, on_frame, ctx, &received, &error);
 pie_server_free(server);
 ```
+
+Inferlets run without a network here: a request one sends fails, with an error
+that does not give this as the reason.

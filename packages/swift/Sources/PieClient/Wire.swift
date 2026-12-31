@@ -34,12 +34,6 @@ enum ClientFrame {
     private static func names(_ handles: [String: UInt64]) -> MessagePack {
         .map(handles.mapValues { MessagePack.int(Int64($0)) })
     }
-
-    /// Whether the server answers this frame with a `response`.
-    var expectsResponse: Bool {
-        if case .signal = self { return false }
-        return true
-    }
 }
 
 /// crates/client's `HandleOp`.

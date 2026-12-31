@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A pass in flight samples the row its own fire gave its lane, whatever the
 //! next pass staged on its other set gives that lane. Frame N fires a plain
 //! lane first and the decode envelope's lane after it (its row 1); frame
@@ -334,11 +332,9 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
 
 #[test]
 fn an_airborne_pass_samples_its_own_row() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let serial = argmaxes(&fixture, false);
     let airborne = argmaxes(&fixture, true);
@@ -354,11 +350,9 @@ fn an_airborne_pass_samples_its_own_row() {
 /// commits.
 #[test]
 fn a_fed_token_past_the_table_faults_its_own_lane() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let mut shell = load_ahead(&fixture, 1024, None, engine::runahead::Runahead::of(2));
     let vocab = engine::ports::token_rows(&fixture.trace).expect("a token table");

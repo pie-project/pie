@@ -160,50 +160,10 @@ pub fn resolve_facts(name: &str, facts: &Facts, profiles: Option<&Path>) -> (Pro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backend_gpu::backend::Tactics as _;
 
     #[test]
     fn the_registry_holds_together() {
         assert_eq!(registry().check(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn an_adapter_runs_the_defaults_wgpu_ran_before() {
-        let d = Device {
-            name: "an adapter".to_string(),
-            vendor: "intel",
-            subgroup_min: Some(8),
-            cores: None,
-            f16: true,
-        };
-        let (profile, report) = resolve(&d, None);
-        assert_eq!(report.used, profile::Source::Defaults);
-        let t = crate::tuning::Tuning::new(profile);
-        assert_eq!(
-            (
-                t.sdpa_tile_rows_per_request(),
-                t.sdpa_split_groups(),
-                t.sdpa_split_min_keys()
-            ),
-            (32, 1, 256)
-        );
-        use crate::tuning::Qmm;
-        for (rows, k, want) in [
-            (1, 4096, Qmm::Qmv),
-            (23, 4096, Qmm::Qmv),
-            (24, 4096, Qmm::Tiled { crossover_tg: 32 }),
-            (512, 4096, Qmm::Tiled { crossover_tg: 32 }),
-            (512, 4100, Qmm::Qmv),
-        ] {
-            assert_eq!(
-                t.qmm(&t.qmm_at(rows, 4096, k, 4, 64))[0],
-                want,
-                "{rows} x {k}"
-            );
-        }
-        for (pairs, experts, tile) in [(15, 8, 1), (16, 8, 16), (256, 8, 32), (4096, 64, 32)] {
-            assert_eq!(t.moe_tile_rows(pairs, experts), tile);
-        }
     }
 
     #[test]

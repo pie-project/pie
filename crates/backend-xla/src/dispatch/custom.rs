@@ -1025,9 +1025,7 @@ impl Run<'_> {
     }
 
     /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
-    /// are device data, so a convolution runs the table-as-data
-    /// `conv::conv3d::conv3d`; `conv3d_boxed` (clip boxes as static attributes)
-    /// needs the boxes on the host, which the walk does not hold.
+    /// are device data, so a convolution reads its clips' boxes as data too.
     fn spatial(&mut self, op: &Conv) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             Conv::Grid { grid, rule: how, y } => crate::lower::lower(self.ctx(), |l| {

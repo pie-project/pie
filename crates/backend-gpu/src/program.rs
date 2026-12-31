@@ -6,7 +6,7 @@
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::program::{
     BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, ProgramRegistration,
-    Rebind, RingFacts,
+    RingFacts,
 };
 use eta_compiler::codegen::launch::LaunchPackage;
 
@@ -255,13 +255,6 @@ pub trait Programs<B: Serve>: Default {
         0
     }
 
-    /// Takes guest step call `call`'s pipeline out, so the next bind that
-    /// dispatches it builds it while serving: the control of
-    /// [`Programs::built_serving`].
-    fn forget_step(&mut self, call: u32) {
-        let _ = call;
-    }
-
     /// What an instance of `program` holds in the pool's `Instance` and
     /// `Channel` slots (`Engine::program_facts`).
     fn facts(&self, program: ProgramId, place: &Place<'_, B>) -> Result<ProgramFacts, Refusal>;
@@ -326,11 +319,6 @@ pub trait Programs<B: Serve>: Default {
     /// resolved it, the evacuation's copies committed. Nothing is left to
     /// refuse: an `Err` is a fault.
     fn install_rebind(&mut self, rebound: Self::Rebound) -> Result<(), Refusal>;
-
-    /// Moves an instance's or a channel's tables and cells to the slot
-    /// refs `rebind` names, whose bytes the runtime copied there
-    /// (`Engine::rebind_slots`).
-    fn rebind_slots(&mut self, pools: &Pools<B>, rebind: &Rebind) -> Result<(), Refusal>;
 
     fn close_instance(&mut self, id: InstanceId) -> Result<(), Refusal>;
 

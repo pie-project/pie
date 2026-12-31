@@ -162,10 +162,6 @@ fn device_boot(
             .parse::<Diagnostics>()
             .map_err(|error| anyhow!("[engine] diagnostics: {error}"))?;
     }
-    knobs.expert_rebalance_steps = opts.expert_rebalance_steps;
-    knobs.expert_load_window = opts.expert_load_window;
-    knobs.expert_rebalance_moves = opts.expert_rebalance_moves;
-    knobs.expert_rebalance_gain = opts.expert_rebalance_gain;
     knobs.spill_per_thread = opts.spill_per_thread;
     // The count CUDA read once, at its first call, from the environment the
     // binary started it with: the shell reads no environment of its own.
@@ -693,7 +689,7 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
-    let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("blobs"));
+    let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("shards"));
     if let Some(snap) = shard_snapshot_dir {
         core = core.with_snapshot_dir(snap.to_path_buf())?;
     }
@@ -1352,7 +1348,7 @@ fn open_gpu_endpoints(
                 );
             }
             let mut core =
-                shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("blobs"));
+                shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("shards"));
             if let Some(snap) = ctx.shard_snapshot_dir {
                 core = core.with_snapshot_dir(snap.to_path_buf())?;
             }

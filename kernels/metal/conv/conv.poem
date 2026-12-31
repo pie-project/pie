@@ -1,5 +1,5 @@
 # Metal Spatial / Conv Kernel Manifest (`kernels/metal/conv/conv.poem`).
-# Direct Tier-1 primitive dispatch for:
+# Primitive dispatch for:
 #   conv.grid, conv.cells, conv.upsample, conv.pixel_shuffle, conv.pixel_unshuffle,
 #   conv.avg_down, conv.patchify, conv.unpatchify, conv.conv3d, conv.group_norm
 # Aligned 1:1 with `[[host_name]]` entrypoints and `[[buffer(0..N-1)]]` layouts

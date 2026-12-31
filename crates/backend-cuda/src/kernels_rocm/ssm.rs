@@ -56,7 +56,7 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::{RaggedTensor, RecurrentPool, StateRows, Tensor};
 
@@ -1012,8 +1012,8 @@ pub fn gdn_gates(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gdn_gates";
     let elem = element(OP, ba.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, ba.dtype, "`{OP}` reads one element");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, ba.dtype)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` lands an f32 decay row");
     if ba.width == 0 || !ba.width.is_multiple_of(2) {
         return Err(refuse(
@@ -1095,15 +1095,19 @@ impl Delta {
                 ),
             ));
         }
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(qkv.width),
             2 * u64::from(k_heads) * u64::from(k_dim) + u64::from(v_heads) * u64::from(v_dim),
-            "the post-convolution qkv's row is the four stated head numbers"
-        );
-        debug_assert!(
-            gates.rows == qkv.rows && gates.width == 2 * v_heads,
-            "the fused `[g_log | beta]` row is two entries per value head"
-        );
+        )?;
+        reads(
+            op,
+            "the `[g_log | beta]` row's width",
+            gates.width,
+            2 * v_heads,
+        )?;
+        debug_assert_eq!(gates.rows, qkv.rows, "one gate row a row");
         debug_assert!(
             y.rows == qkv.rows && u64::from(y.width) == u64::from(v_heads) * u64::from(v_dim),
             "the recurrence lands one value plane per row"
@@ -1400,7 +1404,7 @@ pub fn gated_delta(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(
@@ -1470,16 +1474,10 @@ pub fn gated_delta_carried(
     carry: &Carry,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
-    debug_assert!(
-        gated.ba.dtype == qkv.dtype && gated.dt_bias.dtype == qkv.dtype,
-        "`{OP}` reads its rows, its gates' rows and their bias in one element"
-    );
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
-    debug_assert_eq!(
-        gated.a_log.dtype,
-        Dtype::F32,
-        "`{OP}` reads an f32 decay bank"
-    );
+    reads(OP, "`ba`", gated.ba.dtype, qkv.dtype)?;
+    reads(OP, "`dt_bias`", gated.dt_bias.dtype, qkv.dtype)?;
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", gated.a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "ssm_gdn_step_carried", true, false, false)?;
@@ -1631,218 +1629,6 @@ pub fn gated_delta_tail(
             ctx.stage(),
         ],
     )
-}
-
-/// The tickets every fused step launch draws from (a key head a row).
-const STEP_TICKETS: u32 = crate::kernels_cuda::jit::TICKETS;
-
-/// A gated-delta layer's decode step whole, from the in-projections' rows:
-/// `[qkv | z] = split(qkvz)`, the conv update of `qkv`, the gate prep of
-/// `ba` and the recurrence, in one launch (`ssm_gdn_step_fused`), landing
-/// the split's halves (`qkv`, `z`) and the recurrence's f32 row `y`.
-/// `Ok(false)` where the shape is not the one it is built for (128-wide
-/// heads, a conv of at most four taps, no dilation), which leaves the step
-/// to its primitives.
-#[allow(clippy::too_many_arguments)]
-pub fn gdn_step_fused(
-    ctx: &Ctx,
-    qkvz: Tensor,
-    conv_weight: Tensor,
-    conv_state: &RecurrentPool,
-    conv_width: u32,
-    dilation: u32,
-    ba: Tensor,
-    dt_bias: Tensor,
-    a_log: Tensor,
-    state: &RecurrentPool,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
-    qkv: &mut Tensor,
-    z: &mut Tensor,
-    y: &mut Tensor,
-) -> Result<bool, Error> {
-    const OP: &str = "fused.gdn_step";
-    let channels = 2 * k_heads * k_dim + v_heads * v_dim;
-    let covered = k_dim == CHUNK_HEAD
-        && v_dim == CHUNK_HEAD
-        && k_heads > 0
-        && v_heads.is_multiple_of(k_heads)
-        && (2..=4).contains(&conv_width)
-        && dilation == 1
-        && qkvz.dtype == Dtype::Bf16
-        && ba.dtype == Dtype::Bf16
-        && dt_bias.dtype == Dtype::Bf16
-        && a_log.dtype == Dtype::F32
-        && y.dtype == Dtype::F32
-        && qkvz.width == channels + v_heads * v_dim
-        && qkv.width == channels
-        && z.width == v_heads * v_dim
-        && ba.width == 2 * v_heads
-        && u64::from(conv_weight.rows) * u64::from(conv_weight.width)
-            == u64::from(channels) * u64::from(conv_width)
-        && state.write_state_mask.is_absent() == conv_state.write_state_mask.is_absent()
-        && conv_state.commit_len.is_absent()
-        && conv_state.begin_at.is_absent()
-        && state.commit_len.is_absent()
-        && state.begin_at.is_absent()
-        && (conv_state.write_state || !conv_state.write_state_mask.is_absent())
-        && (state.write_state || !state.write_state_mask.is_absent());
-    if !covered {
-        return Ok(false);
-    }
-    // The state cuts along its value heads, the conv window along its
-    // channels.
-    f32_state(OP, state)?;
-    let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
-    let conv_rows = conv_state.rows(OP, conv_state.conv_slab, conv_state.conv_stride, channels)?;
-    if !rows.keeps(8) {
-        return Ok(false);
-    }
-    let n = nonzero(OP, "rows", qkvz.rows)?;
-    if u64::from(n) * u64::from(k_heads) > u64::from(STEP_TICKETS) {
-        return Ok(false);
-    }
-    let tickets = ctx.tickets(OP, STEP_TICKETS)?;
-    #[allow(clippy::cast_precision_loss)]
-    let q_scale = (k_dim as f32).sqrt().recip();
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            GDN_FILE,
-            "::pie::attn::ssm_gdn_step_fused<128, 128, 256, 4>",
-        ))
-        .apply(Launch::grid([v_heads, n, 1], [FUSED_BLOCK, 1, 1])),
-        &[
-            qkvz.arg(),
-            conv_weight.arg(),
-            conv_rows.arg(),
-            conv_state.write_state.arg(),
-            conv_state.write_state_mask.arg(),
-            ba.arg(),
-            a_log.arg(),
-            dt_bias.arg(),
-            rows.arg(),
-            state.write_state.arg(),
-            state.write_state_mask.arg(),
-            qkv.arg(),
-            z.arg(),
-            y.arg(),
-            ArgValue::Ptr(tickets),
-            stated(OP, k_heads)?.arg(),
-            stated(OP, v_heads)?.arg(),
-            stated(OP, conv_width)?.arg(),
-            q_scale.arg(),
-            ctx.stage(),
-        ],
-    )?;
-    Ok(true)
-}
-
-/// [`gdn_step_fused`] over each lane's carried rows then its own: the conv's
-/// window reads the committed cells, then the carried rows' inputs (`conv`:
-/// plane 0 the conv's input rows, plane 1 its output's keys) and is stored
-/// at the lane's commit; the recurrence reads the carried rows as
-/// [`gated_delta_carried`] does (`step`: `[b | a]`, keys, corrected values).
-/// The own row's conv input, keys, `[b | a]` and corrected value land in its
-/// buffer. `Ok(false)` where the shape is not the fused step's, which leaves
-/// the step to its carried primitives.
-#[allow(clippy::too_many_arguments)]
-pub fn gdn_step_fused_carried(
-    ctx: &Ctx,
-    qkvz: Tensor,
-    conv_weight: Tensor,
-    conv_state: &RecurrentPool,
-    conv_width: u32,
-    dilation: u32,
-    ba: Tensor,
-    dt_bias: Tensor,
-    a_log: Tensor,
-    state: &RecurrentPool,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
-    qkv: &mut Tensor,
-    z: &mut Tensor,
-    y: &mut Tensor,
-    conv: &Carry,
-    step: &Carry,
-) -> Result<bool, Error> {
-    const OP: &str = "fused.gdn_step";
-    let channels = 2 * k_heads * k_dim + v_heads * v_dim;
-    let covered = k_dim == CHUNK_HEAD
-        && v_dim == CHUNK_HEAD
-        && k_heads > 0
-        && v_heads.is_multiple_of(k_heads)
-        && (2..=4).contains(&conv_width)
-        && dilation == 1
-        && qkvz.dtype == Dtype::Bf16
-        && ba.dtype == Dtype::Bf16
-        && dt_bias.dtype == Dtype::Bf16
-        && a_log.dtype == Dtype::F32
-        && y.dtype == Dtype::F32
-        && qkvz.width == channels + v_heads * v_dim
-        && qkv.width == channels
-        && z.width == v_heads * v_dim
-        && ba.width == 2 * v_heads
-        && u64::from(conv_weight.rows) * u64::from(conv_weight.width)
-            == u64::from(channels) * u64::from(conv_width)
-        && state.write_state_mask.is_absent() == conv_state.write_state_mask.is_absent()
-        && conv_state.begin_at.is_absent()
-        && state.begin_at.is_absent()
-        && (conv_state.write_state || !conv_state.write_state_mask.is_absent())
-        && (state.write_state || !state.write_state_mask.is_absent());
-    if !covered {
-        return Ok(false);
-    }
-    f32_state(OP, state)?;
-    let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
-    let conv_rows = conv_state.rows(OP, conv_state.conv_slab, conv_state.conv_stride, channels)?;
-    if !rows.keeps(8) {
-        return Ok(false);
-    }
-    let n = nonzero(OP, "rows", qkvz.rows)?;
-    if u64::from(n) * u64::from(k_heads) > u64::from(STEP_TICKETS) {
-        return Ok(false);
-    }
-    let tickets = ctx.tickets(OP, STEP_TICKETS)?;
-    #[allow(clippy::cast_precision_loss)]
-    let q_scale = (k_dim as f32).sqrt().recip();
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            GDN_FILE,
-            "::pie::attn::ssm_gdn_step_fused_carried<128, 128, 256, 4>",
-        ))
-        .apply(Launch::grid([v_heads, n, 1], [FUSED_BLOCK, 1, 1])),
-        &[
-            qkvz.arg(),
-            conv_weight.arg(),
-            conv_rows.arg(),
-            conv_state.write_state.arg(),
-            conv_state.write_state_mask.arg(),
-            ba.arg(),
-            a_log.arg(),
-            dt_bias.arg(),
-            rows.arg(),
-            state.write_state.arg(),
-            state.write_state_mask.arg(),
-            qkv.arg(),
-            z.arg(),
-            y.arg(),
-            ArgValue::Ptr(tickets),
-            stated(OP, k_heads)?.arg(),
-            stated(OP, v_heads)?.arg(),
-            stated(OP, conv_width)?.arg(),
-            q_scale.arg(),
-            conv.arg(),
-            step.arg(),
-            ctx.stage(),
-        ],
-    )?;
-    Ok(true)
 }
 
 const FUSED_BLOCK: u32 = 256;
@@ -1999,25 +1785,6 @@ impl Delta {
     }
 }
 
-#[cfg(feature = "test-support")]
-#[allow(clippy::too_many_arguments)]
-pub fn gated_delta_chunked_serial(
-    ctx: &Ctx,
-    qkv: RaggedTensor,
-    gates: Tensor,
-    state: &RecurrentPool,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    SERIAL_SCAN.with(|flag| flag.set(true));
-    let out = gated_delta_chunked(ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y);
-    SERIAL_SCAN.with(|flag| flag.set(false));
-    out
-}
-
 thread_local! {
     static SERIAL_SCAN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -2061,7 +1828,7 @@ pub fn gated_delta_chunked(
     /// State columns a scan block owns.
     const SCAN_BV: u32 = 128;
 
-    debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
+    reads(OP, "`gates`", gates.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv.data, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     let lanes = requests(OP, qkv)?;
@@ -2394,19 +2161,16 @@ impl Kda {
                 format!("the KDA plane will not size: {heads} heads x {head_dim} wide"),
             )
         })?;
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(mixed.width),
             3 * u64::from(width),
-            "the post-convolution `[q | k | v]` row is three head planes"
-        );
-        debug_assert!(
-            f.rows == mixed.rows && f.width == width,
-            "the forget projection's row is one head plane"
-        );
-        debug_assert!(
-            b.rows == mixed.rows && b.width == heads,
-            "the beta projection's row is one entry per head"
-        );
+        )?;
+        reads(op, "the forget projection's width", f.width, width)?;
+        debug_assert_eq!(f.rows, mixed.rows, "one forget row a row");
+        reads(op, "the beta projection's width", b.width, heads)?;
+        debug_assert_eq!(b.rows, mixed.rows, "one beta row a row");
         debug_assert!(
             y.rows == mixed.rows && y.width == width,
             "the recurrence lands one head plane per row"
@@ -2558,8 +2322,8 @@ pub fn kda(
     const STEP_BLOCK: u32 = 256;
 
     let elem = element(OP, mixed.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
     f32_state(OP, state)?;
@@ -2629,8 +2393,8 @@ pub fn kda_carried(
     const STEP_BLOCK: u32 = 256;
 
     let elem = element(OP, mixed.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
     f32_state(OP, state)?;
@@ -2793,32 +2557,6 @@ pub fn kda_fold(
     )
 }
 
-/// `kda_chunked` through the token-by-token scan whatever the head: the
-/// reference the chunk-parallel passes answer to.
-#[cfg(feature = "test-support")]
-#[allow(clippy::too_many_arguments)]
-pub fn kda_chunked_serial(
-    ctx: &Ctx,
-    mixed: RaggedTensor,
-    f: Tensor,
-    b: Tensor,
-    dt_bias: Tensor,
-    a_log: Tensor,
-    state: &RecurrentPool,
-    heads: u32,
-    head_dim: u32,
-    norm_eps: f32,
-    gate_floor: f32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    SERIAL_SCAN.with(|flag| flag.set(true));
-    let out = kda_chunked(
-        ctx, mixed, f, b, dt_bias, a_log, state, heads, head_dim, norm_eps, gate_floor, y,
-    );
-    SERIAL_SCAN.with(|flag| flag.set(false));
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn kda_chunked(
     ctx: &Ctx,
@@ -2836,8 +2574,8 @@ pub fn kda_chunked(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.kda_chunked";
 
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed.data, f, b, y, heads, head_dim)?;
     let lanes = requests(OP, mixed)?;

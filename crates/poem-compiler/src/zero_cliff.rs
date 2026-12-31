@@ -4,9 +4,8 @@
 //! (such as weight unpacking, bit-unpacking, codebook LUT lookup, or weight
 //! rotation) MUST either:
 //! 1. Be claimed inside a `.piepack` `Cover` (fused quantized kernel), OR
-//! 2. Be constant-evaluated once at load time (automatic for embeddings &
-//!    1D norms; permitted for projections ONLY when `allow_weight_expand` is
-//!    set and fits within `hbm_headroom_bytes`).
+//! 2. Be an embedding's table or a 1D norm's weight, which is small or read
+//!    by rows.
 //!
 //! Falling through to materialize unpacked weights into the per-`Fire` `Arena`
 //! is unconditionally rejected at compile time with
@@ -14,55 +13,15 @@
 
 use std::collections::BTreeSet;
 
-use poem_ir::{Def, Elemwise, Gather, Operands, Operation, Trace, Ty, ValueId};
+use poem_ir::{Def, Elemwise, Gather, Operands, Operation, Trace, Ty};
 
 use crate::error::Error;
-
-/// Policy governing load-time weight constant evaluation vs. hard rejection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ZeroCliffPolicy {
-    /// Permit load-time constant expansion of uncovered quantized projections
-    /// when their expanded size fits within `hbm_headroom_bytes`.
-    pub allow_weight_expand: bool,
-    /// Available HBM headroom in bytes for load-time expanded projections.
-    pub hbm_headroom_bytes: u64,
-}
-
-/// Classification of a weight-only subgraph permitted for load-time constant
-/// evaluation (0 per-`Fire` Arena cost).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadTimeRole {
-    /// Embedding table or 1D norm weight (automatically constant-evaluated at load).
-    EmbedOrNorm,
-    /// Projection expanded at load time under `--allow-weight-expand`.
-    ExpandedProjection,
-}
-
-/// A weight-only subgraph scheduled for one-time load-time constant evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadTimeEval {
-    pub root_node: u32,
-    pub output: ValueId,
-    pub weights: Vec<String>,
-    pub estimated_bytes: u64,
-    pub role: LoadTimeRole,
-}
-
-/// Result of enforcing the Zero-Cliff gate on a `Trace`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ZeroCliffReport {
-    pub load_time_evals: Vec<LoadTimeEval>,
-    pub covered_weight_nodes: usize,
-}
 
 /// Maximum byte size automatically treated as a small 1D norm/scale vector.
 const AUTO_NORM_BYTE_LIMIT: u64 = 64 * 1024;
 
 /// Enforces the Zero-Cliff Weight Materialization invariant on `trace`.
-pub fn enforce_zero_cliff(
-    trace: &Trace,
-    policy: ZeroCliffPolicy,
-) -> Result<ZeroCliffReport, Error> {
+pub fn enforce_zero_cliff(trace: &Trace) -> Result<(), Error> {
     let n_vals = trace.values.len();
     let mut weight_deps: Vec<Option<BTreeSet<String>>> = vec![None; n_vals];
 
@@ -142,15 +101,9 @@ pub fn enforce_zero_cliff(
     }
 
     let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
-    let mut report = ZeroCliffReport::default();
-    let mut used_budget: u64 = 0;
 
     for (ni, &is_wo) in weight_only_node.iter().enumerate() {
-        if !is_wo {
-            continue;
-        }
-        if cover_of[ni].is_some() {
-            report.covered_weight_nodes += 1;
+        if !is_wo || cover_of[ni].is_some() {
             continue;
         }
 
@@ -183,27 +136,6 @@ pub fn enforce_zero_cliff(
             || estimated_bytes <= AUTO_NORM_BYTE_LIMIT;
 
         if all_embed_or_norm {
-            report.load_time_evals.push(LoadTimeEval {
-                root_node: ni as u32,
-                output: out,
-                weights,
-                estimated_bytes,
-                role: LoadTimeRole::EmbedOrNorm,
-            });
-            continue;
-        }
-
-        if policy.allow_weight_expand
-            && used_budget.saturating_add(estimated_bytes) <= policy.hbm_headroom_bytes
-        {
-            used_budget = used_budget.saturating_add(estimated_bytes);
-            report.load_time_evals.push(LoadTimeEval {
-                root_node: ni as u32,
-                output: out,
-                weights,
-                estimated_bytes,
-                role: LoadTimeRole::ExpandedProjection,
-            });
             continue;
         }
 
@@ -214,7 +146,7 @@ pub fn enforce_zero_cliff(
         });
     }
 
-    Ok(report)
+    Ok(())
 }
 
 fn estimate_tensor_bytes(ty: &Ty) -> u64 {
@@ -407,10 +339,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_cliff_rejects_uncovered_weight_unpack_and_allows_covered_or_load_time_eval() {
-        // 1. Uncovered weight-unpacking projection -> deterministic Rejection!
-        let uncovered = weight_unpack_trace(false, false);
-        let err = enforce_zero_cliff(&uncovered, ZeroCliffPolicy::default()).unwrap_err();
+    fn a_weight_unpacked_outside_a_cover_is_refused_but_an_embedding_s() {
+        let err = enforce_zero_cliff(&weight_unpack_trace(false, false)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -423,62 +353,8 @@ mod tests {
             "expected UncoveredWeightMaterialization, got {err:?}"
         );
 
-        // 2. Covered weight-unpacking projection -> ALLOWED!
-        let covered = weight_unpack_trace(true, false);
-        let rep = enforce_zero_cliff(&covered, ZeroCliffPolicy::default()).unwrap();
-        assert_eq!(rep.covered_weight_nodes, 1);
-        assert!(rep.load_time_evals.is_empty());
-
-        // 3. Embedding consumer -> automatically scheduled as load-time const-eval (0 runtime passes)!
-        let embed_trace = weight_unpack_trace(false, true);
-        let rep_embed = enforce_zero_cliff(&embed_trace, ZeroCliffPolicy::default()).unwrap();
-        assert_eq!(rep_embed.load_time_evals.len(), 1);
-        assert_eq!(rep_embed.load_time_evals[0].role, LoadTimeRole::EmbedOrNorm);
-
-        // 4. Explicit `--allow-weight-expand` with sufficient HBM headroom -> ALLOWED!
-        let rep_expand = enforce_zero_cliff(
-            &uncovered,
-            ZeroCliffPolicy {
-                allow_weight_expand: true,
-                hbm_headroom_bytes: 16 * 1024 * 1024,
-            },
-        )
-        .unwrap();
-        assert_eq!(rep_expand.load_time_evals.len(), 1);
-        assert_eq!(
-            rep_expand.load_time_evals[0].role,
-            LoadTimeRole::ExpandedProjection
-        );
-    }
-
-    #[test]
-    fn pure_cse_deduplicates_redundant_casts() {
-        let mut trace = weight_unpack_trace(false, true);
-        // Duplicate node 0 (same cast of v0 -> v4) and add an output reading v4.
-        trace.values.push(ValueDecl {
-            def: Def::Op(2),
-            ty: Ty::Tensor {
-                shape: vec![Dim::Const(1024), Dim::Const(256)],
-                dtype: Dtype::F32,
-            },
-        });
-        trace.nodes.push(Node {
-            op: Operation::Elemwise(Elemwise::Cast {
-                x: ValueId(0),
-                y: ValueId(4),
-            }),
-            guard: Guard::Always,
-        });
-        trace.outputs.push(poem_ir::Output {
-            name: "dup".into(),
-            value: ValueId(4),
-            grid: None,
-            planes: Vec::new(),
-        });
-        let removed = crate::cse::pure_cse(&mut trace);
-        assert_eq!(removed, 1);
-        assert_eq!(trace.nodes.len(), 2);
-        assert_eq!(trace.outputs[0].value, ValueId(1));
+        enforce_zero_cliff(&weight_unpack_trace(true, false)).expect("a cover claims it");
+        enforce_zero_cliff(&weight_unpack_trace(false, true)).expect("an embedding reads it");
     }
 
     #[test]

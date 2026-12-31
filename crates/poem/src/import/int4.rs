@@ -525,7 +525,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir).expect("it parses");

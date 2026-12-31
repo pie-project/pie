@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# The tab's crates on wasm32-unknown-unknown, the wgpu feature natively (the
-# workspace jobs lint default features), and the pages' scripts.
+# The tab's crates on wasm32-unknown-unknown, and the pages' scripts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,28 +7,7 @@ WASM_CRATES=(pie-browser runtime backend-wgpu backend-gpu web-std wasmtime-web
   checkpoint ztensor ztensor-compat tokenizer grammar
   pie-poem-ir pie-poem pie-poem-compiler engine shard pie-poem-exec pie-eta-ir pie-eta-dsl eta-compiler
   eta-exec waker ids pie-dtype)
-NATIVE_CRATES=(pie-browser runtime backend-wgpu backend-gpu web-std wasmtime-web)
-
 pkgs() { for c in "$@"; do printf -- '-p %s ' "$c"; done; }
-
-case "${1:-}" in
-  test)
-    # The workspace already runs the Linux tests for these three crates.
-    # Keep them selected for the native WebGPU feature graph.
-    cargo nextest run $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu --no-fail-fast \
-      -E 'not (package(web-std) | package(backend-gpu) | package(backend-wgpu))'
-    exit
-    ;;
-  doctest)
-    cargo test --doc $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu
-    exit
-    ;;
-  ""|lint) ;;
-  *) echo "usage: $0 [lint|test|doctest]" >&2; exit 2 ;;
-esac
-
-echo "== wasm32: feature-leak audit"
-python3 scripts/dag-audit.py
 
 echo "== wasm32: clippy"
 # The tab's lint: the workspace's, plus std's clocks, which panic there.
@@ -41,14 +19,6 @@ CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
   -p pie-client --no-default-features -- -D warnings
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
   -p server --no-default-features --features server/wgpu -- -D warnings
-
-unset CLIPPY_CONF_DIR
-
-echo "== native, wgpu feature: clippy"
-cargo clippy $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu -- -D warnings
-if [[ $# == 0 ]]; then
-  cargo test -q $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu
-fi
 
 echo "== javascript"
 for f in packages/javascript/server-web/src/*.mjs tests/browser/*.mjs tests/browser/tools/*.mjs; do

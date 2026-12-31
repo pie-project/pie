@@ -210,33 +210,6 @@ pub fn pack_layers(whole: f64, per_layer: f64, layers: u32, bound_ns: f64) -> (u
     (each, f64::from(each) * own + readout)
 }
 
-/// The submissions a frame of `steps` (each `(whole, per_layer, prompt)`,
-/// ns at the worst ratio) is cut into: each step its own submission, or its
-/// layers' where [`admit_ns`] splits it; each entry the step's index and its
-/// estimate. `Err` names the first step no submission of which fits.
-pub fn frame_submissions(
-    steps: &[(f64, f64, bool)],
-    layers: u32,
-    bound_ns: f64,
-) -> Result<Vec<(usize, f64)>, (usize, Admitted)> {
-    let mut out = Vec::new();
-    for (at, &(whole, per_layer, prompt)) in steps.iter().enumerate() {
-        match admit_ns(whole, per_layer, layers, bound_ns, prompt) {
-            Admitted::Whole { ns } => out.push((at, ns)),
-            Admitted::Layers {
-                per_submission,
-                submissions,
-                ..
-            } => out.extend(std::iter::repeat_n(
-                (at, per_submission),
-                submissions as usize,
-            )),
-            refused @ Admitted::Refused { .. } => return Err((at, refused)),
-        }
-    }
-    Ok(out)
-}
-
 /// The probe a device is re-timed by ([`Probe`]): the smallest shape on the
 /// matmul curve, `rows x width x width` (the curve's narrowest rows at its
 /// narrowest width, `engine::rates::GEMM_ROWS` and `GEMM_WIDTHS`).
@@ -987,8 +960,9 @@ impl SubmitBound {
 /// all but its last row at most (so each prompt lane runs as its own
 /// sequence of pieces, and the rest keeps every lane, the decode lanes and
 /// each prompt lane's last rows); called again on the rest at the ratio
-/// read then. `Err` names why it is refused: no prompt lane to cut, one
-/// row of one layer past the bound, or a lane a piece cannot carry.
+/// read then. With them, the lane the piece is of. `Err` names why it is
+/// refused: no prompt lane to cut, one row of one layer past the bound, or a
+/// lane a piece cannot carry.
 pub fn next_cut(
     held: &SubmitBound,
     step: &engine::fire::Step,
@@ -1018,8 +992,49 @@ pub fn next_cut(
         ));
     };
     let (piece, rest) = split_lane(step, at, facts, fit.min(rows - 1))?;
-    let piece_rows = piece.lanes[0].rows();
-    Ok(Some((piece, rest, piece_rows)))
+    Ok(Some((piece, rest, at as u32)))
+}
+
+/// `error`, a refusal of a piece cut from lane `lane` of a step, as one of the
+/// step's: a piece carries that lane alone, as its lane 0.
+#[must_use]
+pub fn of_piece(error: engine::Error, lane: u32) -> engine::Error {
+    match error {
+        engine::Error::Lanes(mut refused) => {
+            refused.iter_mut().for_each(|fault| fault.lane = lane);
+            engine::Error::Lanes(refused)
+        }
+        error => error,
+    }
+}
+
+/// `error`, a refusal of lanes of `step` past pieces of its lanes `cut` that
+/// went ahead. The lanes it does not name are submitted again whole
+/// ([`engine::Error::Lanes`]), those pieces' rows with them. Rows written
+/// twice stand as once, but a recurrent record would take them in twice and
+/// its request go on to a wrong answer: a lane of `cut` that states one is
+/// refused too, told that it may be sent again.
+#[must_use]
+pub fn past_pieces(error: engine::Error, step: &engine::fire::Step, cut: &[u32]) -> engine::Error {
+    let engine::Error::Lanes(mut refused) = error else {
+        return error;
+    };
+    for &lane in cut {
+        let keeps = (step.lanes.get(lane as usize))
+            .is_some_and(|lane| matches!(lane.record, engine::fire::LaneRecord::Pieces(_)));
+        if keeps && refused.iter().all(|fault| fault.lane != lane) {
+            refused.push(engine::LaneFault {
+                lane,
+                instance: None,
+                reason: format!(
+                    "[{}] the prompt was cut short as another request run with it was \
+                     refused; it may be sent again",
+                    engine::DEVICE_LOST
+                ),
+            });
+        }
+    }
+    engine::Error::Lanes(refused)
 }
 
 /// Why `lane` cannot be cut into pieces of fewer rows: what it states that
@@ -1040,11 +1055,10 @@ fn uncuttable(lane: &engine::fire::Lane, facts: &poem_ir::Facts) -> Option<&'sta
             ..
         }
     );
-    let checks: [(bool, &'static str); 9] = [
+    let checks: [(bool, &'static str); 8] = [
         (lane.kv_less, "it holds no kv slots"),
         (lane.mask.is_some(), "it states a mask"),
         (!lane.inputs.is_empty(), "it feeds guest inputs"),
-        (lane.tap.is_some(), "it taps its rows"),
         (lane.reports != 0, "it asks its fold reported"),
         (
             device_fold,
@@ -1287,6 +1301,53 @@ pub fn layers(trace: &poem_ir::Trace) -> u32 {
 mod tests {
     use super::*;
 
+    /// Prompts cut into pieces that ran, and then a lane beside them refused:
+    /// what goes again takes no row into a record twice, for the prompt that
+    /// keeps one is refused too, to be sent again. One that keeps none, and
+    /// a lane that was not cut, go again.
+    #[test]
+    fn a_refusal_past_a_prompt_s_pieces_never_folds_its_rows_twice() {
+        use engine::fire::{Lane, LaneRecord, Step};
+        let record = || LaneRecord::Pieces(vec![(engine::chunk::ShapeId(1), vec![[3, 3]])]);
+        let lane = |record: LaneRecord, rows: usize| Lane {
+            record,
+            tokens: vec![1; rows],
+            ..Lane::default()
+        };
+        let step = Step {
+            lanes: vec![
+                lane(record(), 1),
+                lane(LaneRecord::Null, 1),
+                lane(record(), 64),
+                lane(LaneRecord::Null, 64),
+            ],
+            ..Step::default()
+        };
+        let refusal = || engine::Error::lane(0, "no room for its mask");
+        let named = |error: engine::Error| -> Vec<(u32, String)> {
+            let engine::Error::Lanes(refused) = error else {
+                panic!("a refusal of lanes: {error}");
+            };
+            (refused.into_iter())
+                .map(|fault| (fault.lane, fault.reason))
+                .collect()
+        };
+        // Lanes 2 and 3 ran in pieces: only 2 keeps a record.
+        let refused = named(past_pieces(refusal(), &step, &[2, 3]));
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert_eq!(refused[0], (0, "no room for its mask".into()));
+        assert_eq!(refused[1].0, 2);
+        assert!(refused[1].1.contains("may be sent again"), "{refused:?}");
+        // Nothing cut: the refused lane alone, as ever.
+        assert_eq!(named(past_pieces(refusal(), &step, &[])).len(), 1);
+        // A piece's own refusal is its prompt's, never the step's lane 0's.
+        let refused = named(past_pieces(of_piece(refusal(), 2), &step, &[2]));
+        assert_eq!(refused, [(2, "no room for its mask".into())]);
+        // What fails the whole frame sends nothing again.
+        let lost = past_pieces(engine::Error::Device("lost".into()), &step, &[2]);
+        assert!(matches!(lost, engine::Error::Device(_)), "{lost}");
+    }
+
     const MS: f64 = 1e6;
     const BOUND: f64 = 2000.0 * MS;
 
@@ -1349,6 +1410,33 @@ mod tests {
             keys,
             prompt: true,
         }
+    }
+
+    /// The submissions a frame of `steps` (each `(whole, per_layer, prompt)`,
+    /// ns at the worst ratio) is cut into: each step its own submission, or its
+    /// layers' where [`admit_ns`] splits it; each entry the step's index and its
+    /// estimate. `Err` names the first step no submission of which fits.
+    fn frame_submissions(
+        steps: &[(f64, f64, bool)],
+        layers: u32,
+        bound_ns: f64,
+    ) -> Result<Vec<(usize, f64)>, (usize, Admitted)> {
+        let mut out = Vec::new();
+        for (at, &(whole, per_layer, prompt)) in steps.iter().enumerate() {
+            match admit_ns(whole, per_layer, layers, bound_ns, prompt) {
+                Admitted::Whole { ns } => out.push((at, ns)),
+                Admitted::Layers {
+                    per_submission,
+                    submissions,
+                    ..
+                } => out.extend(std::iter::repeat_n(
+                    (at, per_submission),
+                    submissions as usize,
+                )),
+                refused @ Admitted::Refused { .. } => return Err((at, refused)),
+            }
+        }
+        Ok(out)
     }
 
     /// `b`'s estimate of `step` as [`frame_submissions`] takes it.

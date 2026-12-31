@@ -28,13 +28,10 @@ pub mod retention {
     pub use crate::bindings::pie::policy::retention_priority as priority;
     pub use crate::bindings::pie::policy::retention_tiers as tiers;
 }
-/// Cluster tables: where processes run and where KV is replicated.
+/// Cluster tables: where processes run.
 pub mod placement {
     pub use crate::bindings::pie::policy::placement_helpers as helpers;
     pub use crate::bindings::pie::policy::placement_workers as workers;
-}
-pub mod replication {
-    pub use crate::bindings::pie::policy::replication_workers as workers;
 }
 /// Cross-tenant KV sharing and Tier-1 cluster memory governance.
 pub mod ext {
@@ -227,8 +224,8 @@ pub mod prelude {
         SessionId, Subject, Tier, Value, WorkerId, WorkingSetId,
     };
     pub use crate::{
-        alarm, cached_on, hint, hint_or_session, hints, notes, placement, replication, retention,
-        schedule, session_hint, snapshot, terminate,
+        alarm, cached_on, hint, hint_or_session, hints, notes, placement, retention, schedule,
+        session_hint, snapshot, terminate,
     };
     pub use alloc::string::{String, ToString};
     pub use alloc::vec::Vec;

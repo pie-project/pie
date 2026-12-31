@@ -12,9 +12,9 @@
 //! count lanes alike, and guards the readers, which must read the whole
 //! fire's tables.
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
 use poem::{

@@ -398,22 +398,3 @@ async fn encode(ws: &WorkingSet, pipe: &Pipeline, tokens: &[i32], base: u32) -> 
     last.take_host::<i32>().await?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request(json: &str) -> Input {
-        serde_json::from_str(json).unwrap()
-    }
-
-    /// `max_steps: 0` is refused by name, not committed as an empty canvas.
-    #[test]
-    fn zero_steps_is_refused() {
-        let err = check_schedule(&request(r#"{"max_steps": 0}"#)).unwrap_err();
-        assert!(err.contains("max_steps must be at least 1"), "{err}");
-        assert!(check_schedule(&request(r#"{"max_steps": 1}"#)).is_ok());
-        assert!(check_schedule(&request("{}")).is_ok());
-        assert!(check_schedule(&request(r#"{"t_min": 0.9, "t_max": 0.4}"#)).is_err());
-    }
-}

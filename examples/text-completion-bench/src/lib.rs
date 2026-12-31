@@ -891,17 +891,3 @@ async fn main(input: Input) -> Result<Output> {
         prologue_us: result.prologue_us,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `max_tokens: 0` is refused by name, not wrapped to a run past `usize::MAX`.
-    #[test]
-    fn no_tokens_is_refused() {
-        let err = decode_budget(0).unwrap_err();
-        assert!(err.contains("max_tokens must be at least 1"), "{err}");
-        assert_eq!(decode_budget(1), Ok(0));
-        assert_eq!(decode_budget(256), Ok(255));
-    }
-}

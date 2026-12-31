@@ -151,12 +151,6 @@ impl Cluster {
         self.pools.remove(&id).is_some()
     }
 
-    /// The gateway that authors the cluster-wide tables: the live one with
-    /// the lowest id. One that is evicted hands it to the next.
-    pub fn author(&self) -> Option<GatewayId> {
-        self.gateways.keys().min().copied()
-    }
-
     pub fn touch(&mut self, node: MemberId, now: Instant) -> bool {
         match node {
             MemberId::Runtime(id) => {

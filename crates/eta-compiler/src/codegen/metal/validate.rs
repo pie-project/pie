@@ -1,16 +1,9 @@
-use crate::codegen::error::{EmitError, RegionForm, ValueLayoutSite};
-use crate::codegen::wellformed::{op_valid, region_ranges_valid, value_types_valid};
-use alloc::string::String;
-use alloc::vec::Vec;
+use crate::codegen::error::EmitError;
 
-use crate::plan::{
-    CompiledStage, Dimension, LibraryOp, PartitionKind, Region, RegionKind, RegionPartition,
-    ScheduleTemplate,
-};
+use crate::plan::{CompiledStage, Dimension, LibraryOp, Region, RegionKind, ScheduleTemplate};
 use eta_ir::op::tags;
 use eta_ir::types::Dtype;
 
-use super::M1OpMeta;
 use crate::codegen::op_view::OpView;
 
 pub(crate) fn library_op_byte(region: &Region) -> u8 {
@@ -117,96 +110,4 @@ pub fn used_channel_slots(ops: &[OpView]) -> usize {
         }
     }
     count
-}
-
-fn partition_valid(stage: &CompiledStage, partition: &RegionPartition) -> Result<(), EmitError> {
-    for region in &partition.regions {
-        region_ranges_valid(stage, region, RegionForm::Unnamed)?;
-        if !library_region_valid(stage, region) {
-            return Err(EmitError::LibraryRegionAbiInvalid(RegionForm::Unnamed));
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_singleton_plan(stage: &CompiledStage) -> Result<Vec<M1OpMeta>, EmitError> {
-    let (operations, result) = validate_singleton_plan_partial(stage);
-    result.map(|()| operations)
-}
-
-pub fn validate_singleton_plan_partial(
-    stage: &CompiledStage,
-) -> (Vec<M1OpMeta>, Result<(), EmitError>) {
-    let mut operations = Vec::new();
-    let result = validate_into(stage, &mut operations);
-    (operations, result)
-}
-
-fn validate_into(stage: &CompiledStage, operations: &mut Vec<M1OpMeta>) -> Result<(), EmitError> {
-    let normalized = &stage.normalized;
-    let value_types = &normalized.value_types;
-    let names = &normalized.names;
-
-    if stage.signature.hash == 0
-        || eta_ir::fnv1a64(&stage.signature.canonical_bytes) != stage.signature.hash
-        || stage.singleton.kind != PartitionKind::Singleton
-    {
-        return Err(EmitError::SingletonPlanIdentityInvalid);
-    }
-    value_types_valid(stage)?;
-    partition_valid(stage, &stage.singleton)?;
-    partition_valid(stage, &stage.fused)?;
-
-    let ops = OpView::of_all(&normalized.ops);
-    if stage.singleton.regions.len() != ops.len() {
-        return Err(EmitError::SingletonPartitionArityMismatch);
-    }
-    operations.reserve(ops.len());
-    let mut result_base: u32 = 0;
-    for (node, op) in ops.iter().enumerate() {
-        let region = &stage.singleton.regions[node];
-        if region.nodes.len() != 1 || region.nodes[0].index() != node {
-            return Err(EmitError::SingletonRegionOrderingMismatch);
-        }
-        if op.tag == tags::KERNEL_CALL {
-            let identity = names
-                .get(op.name_idx as usize)
-                .is_some_and(|name| name == "metal.identity")
-                && op.args.len() == 1
-                && (result_base as usize) < value_types.len()
-                && value_types
-                    .get(op.args[0] as usize)
-                    .is_some_and(|argument| *argument == value_types[result_base as usize]);
-            if !identity {
-                return Err(EmitError::UnsupportedKernelBoundary);
-            }
-        } else if op.tag == tags::SINK_CALL
-            && names.get(op.name_idx as usize).map(String::as_str) != Some("metal.discard")
-        {
-            return Err(EmitError::UnsupportedSinkBoundary);
-        } else if op.tag == tags::OUTPUT
-            && (op.dtype != eta_ir::types::wire_dtype(eta_ir::Dtype::F32)
-                || names.get(op.name_idx as usize).is_none())
-        {
-            return Err(EmitError::UnbindableOutput {
-                name_index: op.name_idx,
-            });
-        }
-        op_valid(op, result_base, stage)?;
-        operations.push(M1OpMeta {
-            node: node as u32,
-            result_base,
-            op: op.clone(),
-        });
-        result_base += op.results;
-    }
-    if stage.singleton.whole_stage_fallback {
-        return Err(EmitError::WholeStageFallbackWithoutCause);
-    }
-    if result_base as usize != value_types.len() {
-        return Err(EmitError::NormalizedValueLayoutMismatch(
-            ValueLayoutSite::MetalNormalized,
-        ));
-    }
-    Ok(())
 }

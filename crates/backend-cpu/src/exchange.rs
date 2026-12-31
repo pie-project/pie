@@ -665,24 +665,6 @@ impl MeshComm {
         }
     }
 
-    /// Looks up a P2P send pipe by `comm`.
-    #[must_use]
-    pub fn p2p_send(&self, comm: CommId) -> Option<&Arc<P2pPipe>> {
-        match self.endpoints.get(&comm)? {
-            CommEndpoint::P2pSend(pipe) => Some(pipe),
-            _ => None,
-        }
-    }
-
-    /// Looks up a P2P recv pipe by `comm`.
-    #[must_use]
-    pub fn p2p_recv(&self, comm: CommId) -> Option<&Arc<P2pPipe>> {
-        match self.endpoints.get(&comm)? {
-            CommEndpoint::P2pRecv(pipe) => Some(pipe),
-            _ => None,
-        }
-    }
-
     /// Aborts all outgoing P2P pipes owned by this rank when a mid-stage fault occurs,
     /// and discards any stale activation from the faulted wave on incoming P2P pipes.
     pub fn abort_outgoing(&self, reason: &str) {

@@ -48,7 +48,7 @@ pub enum Attn {
         plan: ValueId,
         #[input(CACHE)]
         cache: ValueId,
-        #[input]
+        #[input(U8)]
         mask: Option<ValueId>,
         #[input(I32)]
         selection: Option<ValueId>,
@@ -345,7 +345,6 @@ pub enum Attn {
         cache: ValueId,
         /// The tokens a query reads back through, itself included; none
         /// reads every row.
-        #[serde(default)]
         window: Option<u32>,
         heads: u32,
         kv_lora_rank: u32,
@@ -370,7 +369,6 @@ pub enum Attn {
         head_dim: u32,
         top_k: u32,
         ratio: u32,
-        #[serde(default)]
         score: IndexScore,
         #[output(I32)]
         selection: ValueId,

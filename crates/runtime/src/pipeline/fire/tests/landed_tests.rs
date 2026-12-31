@@ -64,14 +64,13 @@ fn song(chunks: u32, guest: u32) -> (usize, Stores) {
         ..ChunkFacts::default()
     };
     facts.validate().unwrap();
-    let pool = crate::store::shared::SharedPool::new(&facts, 256).unwrap();
+    let pool = crate::store::shared::SharedPool::new(&facts).unwrap();
     let model = register_model_with_chunks(
         PAGE,
         &[EngineStores {
             pools: crate::store::chunks::StorePools::of(&facts).unwrap(),
             max_context: 256,
             shared: Some(Arc::new(Mutex::new(pool))),
-            tiers: crate::store::shared::Tiers::of(&facts).unwrap(),
         }],
     );
     let stores = get(model, 0);

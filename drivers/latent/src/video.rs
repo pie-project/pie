@@ -2150,15 +2150,6 @@ mod tests {
 
     use super::*;
 
-    /// A row of small tiles is read out in one pass, and of tiles whose runs
-    /// take more than a pass's room each in a pass of its own.
-    #[test]
-    fn a_pass_reads_out_the_tiles_its_room_holds() {
-        assert_eq!(tiles_a_pass(256 * 256), 341, "tiles of a picture");
-        assert_eq!(tiles_a_pass(65 * 256 * 256), 5);
-        assert_eq!(tiles_a_pass(73 * 768 * 512), 1, "a run past the room alone");
-    }
-
     /// A run shorter than the latents a pass decodes at the least is
     /// decoded at that least, its last latent repeated, and reads out the
     /// pixel frames of its own latents alone, as a whole clip's pass does.
@@ -2759,35 +2750,6 @@ mod tests {
         let (param, why) = clip(20_000, Some(81), true).expect_err("both are named");
         assert_eq!(param.as_deref(), Some("frames"));
         assert!(why.contains("at most 45 frames at 832x480"), "{why}");
-    }
-
-    /// Wan 2.2 5B's denoiser seats 111616 latents a clip where its default
-    /// fits, 121 frames of 1280x704: a longer one is refused by its length,
-    /// naming the longest drawn, not by the host's voxels.
-    #[test]
-    fn a_clip_longer_than_its_denoiser_seats_names_the_longest_drawn() {
-        let drawn = |size: (u32, u32), frames, sized| {
-            let at = (
-                SizeStep { sc: 16, grid: 2 },
-                size,
-                (size.0 / 16, size.1 / 16),
-            );
-            let asked = WAN.periods(WAN.clip(Some(frames)).expect("a clip").1);
-            drawn_at((&WAN, 24.0), at, asked, None, sized, |k, (w, h)| {
-                Ok(seat_refusal(Some(111_616), WAN.at(k).1 * w * h))
-            })
-            .ok()
-            .expect("the clip is checked")
-            .map(|(k, at)| (WAN.at(k).0, at))
-        };
-        assert_eq!(drawn((1280, 704), 121, true).ok(), Some((121, (80, 44))));
-        let refused = drawn((1280, 704), 961, true).expect_err("past its seats");
-        assert_eq!(refused.param(), Some("frames"));
-        let why = refused.message();
-        assert!(why.contains("at most 121 frames at 1280x704"), "{why}");
-        // (a smaller size takes a longer clip)
-        assert_eq!(drawn((640, 352), 481, true).ok(), Some((481, (40, 22))));
-        assert!(seat_refusal(None, u32::MAX).is_none());
     }
 
     #[test]

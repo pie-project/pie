@@ -1,7 +1,7 @@
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -101,8 +101,8 @@ pub fn ragged(
     let t = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     // (no matrix core reads f32)
     let plain = q.dtype == Dtype::F32;
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
-    debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
+    reads(OP, "`v`", v.dtype, q.dtype)?;
     let Some(stamp) = STAMPS.into_iter().find(|stamp| head_dim <= *stamp) else {
         return Err(refuse(
             OP,

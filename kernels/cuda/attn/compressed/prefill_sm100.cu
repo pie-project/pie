@@ -625,14 +625,6 @@ __device__ __forceinline__ void sparse_body(
 }
 
 template <bool kSelected, int kWF = 0, int kPF = 0>
-__global__ __launch_bounds__(384, 1) void sparse(
-    const __grid_constant__ tc5::TmaMap map_win, const __grid_constant__ tc5::TmaMap map_ent,
-    const __grid_constant__ tc5::TmaMap map_win_run, const __grid_constant__ tc5::TmaMap map_ent_run,
-    const __grid_constant__ tc5::TmaMap map_q, const Params p) {
-    sparse_body<kSelected, kWF, kPF>(map_win, map_ent, map_win_run, map_ent_run, map_q, p);
-}
-
-template <bool kSelected, int kWF = 0, int kPF = 0>
 __global__ __launch_bounds__(384, 1) void pie_compressed_sparse(
     const __grid_constant__ tc5::TmaMap map_win,
     const __grid_constant__ tc5::TmaMap map_ent,
@@ -701,35 +693,6 @@ __global__ __launch_bounds__(384, 1) void pie_compressed_sparse(
     p.turn.low = turn_low;
     p.turn.high = turn_high;
     sparse_body<kSelected, kWF, kPF>(map_win, map_ent, map_win_run, map_ent_run, map_q, p);
-}
-
-// DeepSeek's quantized rows (`prim/kv_rows.cuh`, format F) widened for the
-// pass above, a page at a time: page i of `out` is page indices[i] of the
-// quantized plane, and out_indices[i] = i, so the pass reads the staged
-// plane through the same page_indptr. A warp a row, a lane two 8-dim runs.
-template <int F>
-__global__ __launch_bounds__(256) void stage_pages(
-    const std::uint8_t* __restrict__ fp8,
-    bf16* __restrict__ out,
-    const u32* __restrict__ indices,
-    u32* __restrict__ out_indices,
-    int n,
-    int page,
-    long long page_stride)
-{
-    const int i = static_cast<int>(blockIdx.x);
-    if (i >= n) return;
-    if (threadIdx.x == 0) out_indices[i] = static_cast<u32>(i);
-    const long long src = indices[i];
-    const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
-    for (int r = warp; r < page; r += 8) {
-        const kv_rows::DsRow row = kv_rows::rows_at<F>(const_cast<std::uint8_t*>(fp8), src, r, page, page_stride);
-        bf16* dst = out + (static_cast<long long>(i) * page + r) * kD;
-#pragma unroll
-        for (int c = lane; c < kD / 8; c += 32) {
-            *reinterpret_cast<uint4*>(dst + c * 8) = kv_rows::rows_load8<F>(row.data, row.scales, c * 8);
-        }
-    }
 }
 
 }

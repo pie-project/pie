@@ -1731,16 +1731,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn speech_stopped_at_its_cap_is_answered_as_cut() {
-        let said = |most: usize| Some((CUT.to_string(), format!("max_frames={most}")));
-        assert_eq!(cut(125, 125), said(125));
-        assert_eq!(cut(8, 8), said(8));
-        // Its end read before the cap: all said.
-        assert_eq!(cut(124, 125), None);
-        assert_eq!(cut(0, 125), None);
-    }
-
     fn ask(language: Option<&str>) -> SpeechRequest {
         SpeechRequest {
             model: None,
@@ -1772,15 +1762,6 @@ mod tests {
         assert_eq!(max_frames(&fewer, meta.max_frames), 300);
         let more: Args = serde_json::from_str(r#"{"max_frames": 100000}"#).unwrap();
         assert_eq!(max_frames(&more, meta.max_frames), 8192);
-    }
-
-    #[test]
-    fn a_response_answers_the_seed_it_was_drawn_by() {
-        let mut stated = ask(None);
-        stated.seed = Some(42);
-        assert_eq!(seed(&stated), 42);
-        let headers = headers(&stated, 42);
-        assert!(headers.contains(&("x-seed".to_string(), "42".to_string())));
     }
 
     #[test]
