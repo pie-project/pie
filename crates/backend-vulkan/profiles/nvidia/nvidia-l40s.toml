@@ -1,0 +1,29 @@
+api = 1
+
+[target]
+device = "NVIDIA L40S"
+assumes = { coopmat = true }
+
+[provenance]
+measured = ["kernel.qmm"]
+
+[kernel]
+# `pie-tune` over banks of 2, 4 and 8 bits and 1024 to 34816 columns, and chats
+# served of a 4-bit 0.6B and 4B: the 64-row cooperative-matrix tile takes about
+# one time from 4 rows to 64, which the vector kernel passes the later the fewer
+# the bank's columns: at 8 rows over 32768 of 4 bits and fewer, past 64 over
+# 1024. Banks of 8 bits keep the vector kernel longer.
+qmm = [
+  { when = "coopmat and rows > 64", use = "coopmat" },
+  { when = "coopmat and rows > 32 and n > 1024", use = "coopmat" },
+  { when = "coopmat and rows >= 24 and n >= 8192", use = "coopmat" },
+  { when = "coopmat and rows >= 32 and n >= 3072 and bits <= 4", use = "coopmat" },
+  { when = "coopmat and rows >= 16 and n >= 8192 and bits <= 4", use = "coopmat" },
+  { when = "coopmat and rows >= 12 and n >= 12288 and bits <= 4", use = "coopmat" },
+  { when = "coopmat and rows >= 8 and n >= 32768 and bits <= 4", use = "coopmat" },
+  { when = "rows > 64", use = "tiled", crossover_tg = 160 },
+  { when = "subgroup >= 32", use = "one_row", lanes = 32, rows = 1 },
+  { when = "rows <= 2", use = "qmv", vecs = 2 },
+  { when = "rows <= 4", use = "qmv", vecs = 4 },
+  { use = "qmv", vecs = 8 },
+]
