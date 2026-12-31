@@ -174,6 +174,11 @@ impl Drop for TokenRx {
 pub const LOST_AFTER_OUTPUT: &str = "the worker running this turn was lost after it sent output; \
                                      what it sent stands, and the turn did not finish: retry it";
 
+/// What a client hears when the worker running its request is lost before
+/// the answer began, and the request runs nowhere else.
+pub const LOST_BEFORE_OUTPUT: &str =
+    "the worker running this request was lost before its answer began: send it again";
+
 #[derive(Debug, Clone)]
 pub enum AdmitReject {
     Full(String),

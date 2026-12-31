@@ -49,7 +49,9 @@ use crate::blob::Staged;
 use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::ingress::stream;
 use crate::route::model::{self, Asked, Unrouted};
-use crate::session::{Identity, SessionError, SessionHandle, TokenRx, TurnInput};
+use crate::session::{
+    Identity, LOST_BEFORE_OUTPUT, SessionError, SessionHandle, TokenRx, TurnInput,
+};
 
 const PROP_HEADER_PREFIX: &str = "x-plex-hint-";
 const SESSION_HEADER: &str = "x-plex-session";
@@ -377,7 +379,7 @@ pub async fn relay(State(state): State<GatewayState>, request: Request) -> Respo
             })) => return failed(result),
             Some(Tokens::Chunk(ServerMessage::ServeAbort { reason, .. })) => {
                 return if rx.lost() {
-                    said(StatusCode::SERVICE_UNAVAILABLE, reason)
+                    said(StatusCode::SERVICE_UNAVAILABLE, LOST_BEFORE_OUTPUT)
                 } else {
                     failed(reason)
                 };
@@ -389,10 +391,7 @@ pub async fn relay(State(state): State<GatewayState>, request: Request) -> Respo
             None => {
                 return match fed.as_ref().and_then(stream::Fed::why) {
                     Some(why) => said(StatusCode::REQUEST_TIMEOUT, why),
-                    None => said(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        crate::session::LOST_AFTER_OUTPUT,
-                    ),
+                    None => said(StatusCode::SERVICE_UNAVAILABLE, LOST_BEFORE_OUTPUT),
                 };
             }
         }

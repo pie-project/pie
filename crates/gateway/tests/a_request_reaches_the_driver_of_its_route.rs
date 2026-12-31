@@ -95,6 +95,8 @@ struct DriverWorker {
     gateway: GatewayInboundClient,
     served: Served,
     cancelled: Arc<AtomicU32>,
+    /// Told to go: its link closes.
+    gone: Arc<tokio::sync::Notify>,
 }
 
 impl DriverWorker {
@@ -191,6 +193,12 @@ impl WorkerControl for DriverWorker {
             blob,
         };
         self.served.lock().unwrap().push(handed.clone());
+        if handed.path == "/custom/lost" {
+            self.gone.notify_one();
+            return Accepted::Ok {
+                worker: self.worker_id,
+            };
+        }
         let answer = self.answer(corr_id, &handed);
         tokio::spawn(async move {
             for message in answer {
@@ -334,14 +342,25 @@ async fn rig_of(models: &[&str], beat: gateway::Beat) -> Rig {
             gateway: inbound,
             served: served.clone(),
             cancelled: cancelled.clone(),
+            gone: Arc::default(),
         };
-        tokio::spawn(
-            BaseChannel::with_defaults(server_half)
-                .execute(worker.serve())
-                .for_each_concurrent(None, |req| async move {
-                    tokio::spawn(req);
-                }),
-        );
+        let told = worker.gone.clone();
+        // It serves on for a moment, so that the gateway hears it accepted.
+        let gone = async move {
+            told.notified().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let serving = BaseChannel::with_defaults(server_half)
+            .execute(worker.serve())
+            .for_each_concurrent(None, |req| async move {
+                tokio::spawn(req);
+            });
+        tokio::spawn(async move {
+            tokio::select! {
+                () = serving => {}
+                () = gone => {}
+            }
+        });
     }
     Rig {
         listen_addr,
@@ -524,6 +543,17 @@ async fn a_response_cut_short_is_no_whole_one() {
     assert_eq!(reply.status, 200);
     assert!(reply.chunked, "{}", reply.headers);
     assert!(!reply.terminated, "a cut body ended as a whole one");
+}
+
+/// A request whose only worker is lost before its answer began is told so,
+/// not that output was sent.
+#[tokio::test]
+async fn a_request_whose_worker_is_lost_unanswered_is_told_to_come_again() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "GET", "/custom/lost", &[], b"").await;
+    let body = String::from_utf8(reply.body).unwrap();
+    assert_eq!(reply.status, 503, "{body}");
+    assert!(body.contains("before its answer began"), "{body}");
 }
 
 /// A path no route takes is a 404, and the gateway's model list is no
