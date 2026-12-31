@@ -138,6 +138,36 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
     }
 }
 
+/// The coded formats this engine's load does not decode, though CUDA's
+/// platform, which it lowers for, reads them as stored: a deployment for this
+/// engine holds such a weight at the model's own precision.
+pub const UNREAD_STORED: &[poem_ir::Unread] = &[
+    coded(poem_ir::Dtype::U2g32),
+    coded(poem_ir::Dtype::U2g64),
+    coded(poem_ir::Dtype::U2g128),
+    coded(poem_ir::Dtype::U4g32),
+    coded(poem_ir::Dtype::U4g64),
+    coded(poem_ir::Dtype::U8g64),
+    coded(poem_ir::Dtype::U2g16k),
+    coded(poem_ir::Dtype::I3g16k),
+    coded(poem_ir::Dtype::Ptq1_0),
+    coded(poem_ir::Dtype::Nvfp4),
+    coded(poem_ir::Dtype::E4m3tile128),
+    coded(poem_ir::Dtype::E4m3g128),
+    coded(poem_ir::Dtype::E4m3tensor),
+    coded(poem_ir::Dtype::Fp8b128),
+    coded(poem_ir::Dtype::Fp8b32),
+    coded(poem_ir::Dtype::Mxfp8),
+];
+
+const fn coded(dtype: poem_ir::Dtype) -> poem_ir::Unread {
+    poem_ir::Unread {
+        dtype,
+        step: None,
+        dense: false,
+    }
+}
+
 /// The code width of a scheme of offset-binary codes under f16 gains.
 fn offset_binary_bits(scheme: checkpoint::types::QuantScheme) -> Option<u32> {
     match scheme {
@@ -3330,6 +3360,111 @@ mod tests {
             panic!("float logits");
         };
         assert!(logits.iter().all(|v| v.is_finite()), "{logits:?}");
+    }
+
+    /// A table and a product in each of the sixteen formats this engine holds
+    /// widened land at the values their codes hold.
+    #[test]
+    fn every_listed_format_lands_widened_at_its_values() {
+        use checkpoint::types::QuantScheme;
+        const ENTRY: &str = "def model():\n    \
+             return program(struct(embed = embed(256, 256), head = linear(256, 256)), forward)\n\
+             def forward(s, inputs):\n    \
+             output(\"logits\", s.head(s.embed(inputs.tokens())))\n";
+        let dir = std::env::temp_dir().join(format!("pie_cpu_codes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        std::fs::write(dir.join("coded.poem"), ENTRY).expect("the entry");
+        assert_eq!(UNREAD_STORED.len(), 16);
+        for at in UNREAD_STORED.iter().map(|unread| unread.dtype) {
+            // Codes of 0x55 under factors of a half; a block's own decode.
+            let (kind, value) = match at {
+                Dtype::U2g16k => (Some(("q2_k", QuantScheme::GgufQ2K)), 0.0),
+                Dtype::I3g16k => (Some(("q3_k", QuantScheme::GgufQ3K)), 0.0),
+                Dtype::Ptq1_0 => (Some(("ptq1_0", QuantScheme::Ptq1_0)), 0.0),
+                Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => (None, 1.0 * 0.5 + 0.5),
+                Dtype::U4g32 | Dtype::U4g64 => (None, 5.0 * 0.5 + 0.5),
+                Dtype::U8g64 => (None, 85.0 * 0.5 + 0.5),
+                Dtype::Nvfp4 => (None, 3.0 * 13.0 * 0.5),
+                _ => (None, 13.0 * 0.5),
+            };
+            let (shape, path) = (vec![256, 256], dir.join(format!("{at:?}.zt")));
+            let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+            let mut held = vec![value];
+            if let Some((kind, scheme)) = kind {
+                let row = ztensor::vocab::gguf::row_of(kind).expect("a block");
+                let mut block = vec![0x55; row.block_bytes as usize - 4];
+                block.extend([0, 0x38, 0, 0x3c]);
+                held = vec![0.0; row.elems_per_block as usize];
+                checkpoint::executor::walk::decode_gguf_block_into(scheme, &block, &mut held);
+                let bytes = block.repeat(256 * 256 / held.len());
+                for name in ["embed", "head"] {
+                    let object = writer.object(name, |o| {
+                        let sizes = [
+                            ("elems_per_block", row.elems_per_block),
+                            ("block_bytes", row.block_bytes),
+                        ];
+                        let o = (o.shape(shape.clone()).layout(row.layout_id()))
+                            .attributes(ztensor::format::cbor::map(sizes));
+                        match row.term() {
+                            Some(term) => o.term(term),
+                            None => o,
+                        }
+                        .bytes(&bytes)
+                    });
+                    object.expect("the blocks land");
+                }
+            } else {
+                let term = ztensor::Term::parse(at.term()).expect("a type");
+                let planes = term.planes(&shape).expect("its planes");
+                let planes = planes.iter().map(|plane| {
+                    let one: &[u8] = match plane.leaf {
+                        ztensor::Leaf::BF16 => &[0, 0x3f],
+                        ztensor::Leaf::F32 => &[0, 0, 0, 0x3f],
+                        ztensor::Leaf::E8M0 => &[126],
+                        _ => &[0x55],
+                    };
+                    one.repeat(plane.len as usize / one.len())
+                });
+                let planes: Vec<Vec<u8>> = planes.collect();
+                for name in ["embed", "head"] {
+                    let object = writer.object(name, |o| {
+                        (o.shape(shape.clone()).term(term.clone()))
+                            .planes(planes.iter().map(Vec::as_slice))
+                    });
+                    object.expect("the planes land");
+                }
+            }
+            writer.finish().expect("the container closes");
+            let src = ztensor::Source::open(&path).expect("it reads back");
+            let (entry, args) = (poem::star::Source::dir(&dir), poem::Args::new());
+            let program = poem::star::Program::open_with_args(&entry, "coded.poem", &args);
+            let formats = checkpoint::file::formats::artifact_formats(&src).expect("its formats");
+            let (cuda, program) = (Platform::Cuda, program.expect("the entry opens"));
+            let served = poem_compiler::catalog::Deployment::of_canonical(
+                program,
+                "coded",
+                &src,
+                &formats,
+                None,
+                None,
+                1,
+                1,
+                cuda,
+                UNREAD_STORED,
+            );
+            let served = served.unwrap_or_else(|why| panic!("{at:?}: {}", why.0));
+            let contract = served.contract(&src, cuda).expect("its contract");
+            let (weights, _) = weights_by_contract(&path, &served.trace(cuda), &contract)
+                .unwrap_or_else(|why| panic!("{at:?}: {why}"));
+            for name in ["embed", "head"] {
+                let read = weights(name, 256 * 256);
+                assert!(
+                    read.chunks(held.len()).all(|read| read == held),
+                    "{at:?} `{name}`"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
     }
 
     /// A lane that reads several rows out has the logits of each, not the

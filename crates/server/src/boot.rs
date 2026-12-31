@@ -618,18 +618,18 @@ fn served_adapters(
 }
 
 /// The stored formats the engine `backend` has no kernel for, though the
-/// platform it lowers for reads them as stored: a PTQ1_0 ternary bank on the
-/// CPU engine (served on CUDA's platform), and what the CUDA engine says of
-/// this build ([`backend_cuda::UNREAD_STORED`]). Such a weight is held
-/// widened.
-#[cfg_attr(not(feature = "backend-cuda"), allow(unused_variables))]
+/// platform it lowers for reads them as stored: what the CPU engine (served on
+/// CUDA's platform) says its load does not decode
+/// ([`backend_cpu::UNREAD_STORED`]), and what the CUDA engine says of this
+/// build ([`backend_cuda::UNREAD_STORED`]). Such a weight is held widened.
+#[cfg_attr(
+    not(all(feature = "net", feature = "backend-cuda")),
+    allow(unused_variables)
+)]
 fn unread_stored(backend: &str, cpu: bool) -> &'static [poem_ir::Unread] {
+    #[cfg(feature = "net")]
     if cpu {
-        return &[poem_ir::Unread {
-            dtype: poem_ir::Dtype::Ptq1_0,
-            step: None,
-            dense: false,
-        }];
+        return backend_cpu::UNREAD_STORED;
     }
     #[cfg(feature = "backend-cuda")]
     if backend == "cuda" {
