@@ -3715,9 +3715,12 @@ impl VmPool {
                     runs: Vec::new(),
                 })?;
             }
-            engine.settle_copies()
+            Ok(())
         })();
-        if let Err(err) = copy_res {
+        // What was sent lands first, all of it or not: the slots of a pin that
+        // failed go back for anyone to write.
+        let settled = engine.settle_copies();
+        if let Err(err) = copy_res.and(settled) {
             rollback(self, allocated, flipped);
             return Err(err);
         }
@@ -3852,38 +3855,43 @@ impl VmPool {
         if !self.supports_tiers {
             return Err(Error::unsupported(engine.kind(), "clone_pages"));
         }
-        if !dev_pairs.is_empty() {
-            if kind == PageKind::Kv {
-                let (src_page_ids, dst_page_ids): (Vec<u32>, Vec<u32>) =
-                    dev_pairs.into_iter().unzip();
-                engine.copy_kv(&engine::KvCopy {
-                    src: self.device_domain,
-                    dst: self.device_domain,
-                    src_page_ids,
-                    dst_page_ids,
-                    moves: Vec::new(),
-                    windowed: Vec::new(),
-                })?;
-            } else {
+        let copied = (|| -> Result<()> {
+            if !dev_pairs.is_empty() {
+                if kind == PageKind::Kv {
+                    let (src_page_ids, dst_page_ids): (Vec<u32>, Vec<u32>) =
+                        dev_pairs.into_iter().unzip();
+                    engine.copy_kv(&engine::KvCopy {
+                        src: self.device_domain,
+                        dst: self.device_domain,
+                        src_page_ids,
+                        dst_page_ids,
+                        moves: Vec::new(),
+                        windowed: Vec::new(),
+                    })?;
+                } else {
+                    engine.copy_slots(&SlotCopy {
+                        shape: shape.id,
+                        src: self.device_domain,
+                        dst: self.device_domain,
+                        slots: dev_pairs,
+                        runs: Vec::new(),
+                    })?;
+                }
+            }
+            for (_, (src, slots)) in by_domain {
                 engine.copy_slots(&SlotCopy {
                     shape: shape.id,
-                    src: self.device_domain,
+                    src,
                     dst: self.device_domain,
-                    slots: dev_pairs,
+                    slots,
                     runs: Vec::new(),
                 })?;
             }
-        }
-        for (_, (src, slots)) in by_domain {
-            engine.copy_slots(&SlotCopy {
-                shape: shape.id,
-                src,
-                dst: self.device_domain,
-                slots,
-                runs: Vec::new(),
-            })?;
-        }
-        engine.settle_copies()
+            Ok(())
+        })();
+        // (landed first, all of it or not, as a pin that fails)
+        let settled = engine.settle_copies();
+        copied.and(settled)
     }
 
     // --- Logical VM Records ---
@@ -4343,11 +4351,16 @@ impl VmPool {
             for (_, domain, src_p, dst_p) in &allocated {
                 self.copy_piece_lists(engine, *domain, self.device_domain, src_p, dst_p, false)?;
             }
-            if self.supports_tiers {
-                engine.settle_copies()?;
-            }
             Ok(())
         })();
+        // What was sent lands first, all of it or not: the slots of a pin that
+        // failed go back for anyone to write.
+        let copy_res = if self.supports_tiers {
+            let settled = engine.settle_copies();
+            copy_res.and(settled)
+        } else {
+            copy_res
+        };
         if let Err(err) = copy_res {
             rollback(self, allocated, flipped);
             return Err(err);
@@ -6975,6 +6988,10 @@ mod tests {
         keyed: HashMap<u32, u32>,
         /// The record move that fails, counted from 0.
         fail_move: Option<usize>,
+        /// The copy between tiers that fails, counted from 0.
+        fail_copy: Option<usize>,
+        /// Copies between tiers not waited for yet.
+        unsettled: usize,
         /// Evacuations are refused, the table as it stood.
         refuse_evacuations: bool,
         residencies: Vec<WeightResidency>,
@@ -7002,6 +7019,8 @@ mod tests {
                 record_moves: Vec::new(),
                 keyed: HashMap::new(),
                 fail_move: None,
+                fail_copy: None,
+                unsettled: 0,
                 refuse_evacuations: false,
                 residencies: Vec::new(),
                 slot_copies: Vec::new(),
@@ -7059,6 +7078,10 @@ mod tests {
             self.table.apply(ev)
         }
         fn copy_slots(&mut self, copy: &SlotCopy) -> Result<()> {
+            if self.fail_copy == Some(self.slot_copies.len()) {
+                return Err(Error::Device("the copy faulted".into()));
+            }
+            self.unsettled += 1;
             for &(from, to) in &copy.slots {
                 if let Some(&held) = self.contents.get(&(copy.src, copy.shape, from)) {
                     self.contents.insert((copy.dst, copy.shape, to), held);
@@ -7089,12 +7112,34 @@ mod tests {
         }
         fn settle_copies(&mut self) -> Result<()> {
             self.kv_copies_settled = self.kv_copies.len();
+            self.unsettled = 0;
             Ok(())
         }
         fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
             self.residencies.push(residency.clone());
             Ok(self.held_bytes)
         }
+    }
+
+    /// Two records come back in one pin and the second's copy faults: what the
+    /// first's still brings lands before its slots go back, for whoever takes
+    /// them next may write them on another stream.
+    #[test]
+    fn a_pin_that_fails_halfway_waits_for_what_it_sent() {
+        let (mut pool, mut eng) = init_pool(16, 8, 0, true);
+        let mut events = Vec::new();
+        for id in [1, 2] {
+            pool.alloc_record(&mut eng, id, &mut events).unwrap();
+        }
+        pool.unpin_records(&mut eng, &[1, 2], UnpinMode::Preserve, &mut events)
+            .unwrap();
+        for id in [1, 2] {
+            assert!(pool.swap_out_record(&mut eng, id, &mut events).unwrap());
+        }
+        eng.settle_copies().unwrap();
+        eng.fail_copy = Some(eng.slot_copies.len() + 1);
+        assert!(pool.pin_records(&mut eng, &[1, 2], &mut events).is_err());
+        assert_eq!(eng.unsettled, 0, "slots went back under a copy into them");
     }
 
     fn init_pool(total: u32, host: u32, disk: u32, with_record: bool) -> (VmPool, MockPoolEngine) {
