@@ -1607,6 +1607,35 @@ async fn a_budget_cut_while_pages_are_laid_together_costs_no_page() {
 /// there was brought back too and has not stepped: then one has to go.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_refused_beside_held_fires_gets_its_room() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut refused = 0;
+    // (chats, the shard's room in chunks: each chat holds two)
+    for (chats, room) in [(3, 4), (4, 6), (5, 8), (6, 10), (3, 5), (4, 7), (5, 9)] {
+        refused += the_room_goes_round(chats, room, 0).await;
+    }
+    assert!(refused > 20, "{refused} restores refused");
+}
+
+/// The same, each chat put out while its program waited for whole chunks at a
+/// bind, on a pool that packs and is full of finished chats' cache, which lies
+/// between the chats' pages in every chunk. The planner makes the chunks of
+/// the cache and by packing, and the shard may still refuse the restore.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_restore_that_wants_whole_chunks_gets_both() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut refused = 0;
+    for (chats, room) in [(3, 4), (4, 6), (5, 8), (6, 10), (3, 5), (4, 7), (5, 9)] {
+        for binds in [1, 4, 7] {
+            refused += the_room_goes_round(chats, room, binds).await;
+        }
+    }
+    assert!(refused > 60, "{refused} restores refused");
+}
+
+/// Runs a fleet of `chats` to its end on a shard with room for `room` chunks
+/// of theirs, each chat put out owing a bind of `binds` single chunks. How
+/// many restores the shard refused.
+async fn the_room_goes_round(chats: u32, room: u32, binds: u32) -> usize {
     use crate::planner::proc::Residency;
     use crate::store::kv::working_set::{KvFireLease, KvWorkingSet};
     struct Chat {
@@ -1619,139 +1648,219 @@ async fn a_restore_refused_beside_held_fires_gets_its_room() {
         back: Option<u32>,
         was: Residency,
     }
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let mut refused = 0;
-    // (chats, the shard's room in chunks: each chat holds two)
-    for (chats, room) in [(3, 4), (4, 6), (5, 8), (6, 10), (3, 5), (4, 7), (5, 9)] {
-        let mut lane = crate::scheduler::worker::test_lane::TestLane::install(0);
-        let tracker = Arc::new(VmTracker::new(64));
-        let model = budgeted_model(&tracker, None);
-        let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-        tracker.on_capacity(stated(4 * chats));
-        let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
-        planner.arm_drain_task();
-        crate::rt::test_clock::start();
-        let mut fleet: Vec<Chat> = (0..chats)
-            .map(|_| {
-                let ws = kv_set(model, 0, u64::from(2 * LIST));
-                let set = KvWorkingSet::new(model, 0, ws, PAGE_TOKENS);
-                let (pid, residency) = process(&planner);
-                (residency.lock().unwrap().kv_working_sets)
-                    .insert((model, 0, ws), set.suspend_handle());
-                Chat {
-                    pid,
-                    set,
-                    _residency: residency,
-                    held: None,
-                    steps: 3,
-                    back: None,
-                    was: Residency::Resident,
+    let mut lane = crate::scheduler::worker::test_lane::TestLane::install(0);
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let budget = 4 * chats + 2 * binds;
+    tracker.on_capacity(stated(budget));
+    let stores = get(model, 0);
+    if binds > 0 {
+        (stores.shared.as_ref().unwrap().lock().unwrap()).shard_packs_records();
+    }
+    let kv = |of: &mut dyn FnMut(&mut crate::store::kv::KvStore)| {
+        crate::store::registry::with_kv_lock(&stores.kv, "test-fleet", |kv| of(kv));
+    };
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    crate::rt::test_clock::start();
+    let mut fleet: Vec<Chat> = (0..chats)
+        .map(|_| {
+            let ws = kv_set(model, 0, if binds > 0 { 0 } else { u64::from(2 * LIST) });
+            let set = KvWorkingSet::new(model, 0, ws, PAGE_TOKENS);
+            let (pid, residency) = process(&planner);
+            (residency.lock().unwrap().kv_working_sets)
+                .insert((model, 0, ws), set.suspend_handle());
+            Chat {
+                pid,
+                set,
+                _residency: residency,
+                held: None,
+                steps: 3,
+                back: None,
+                was: Residency::Resident,
+            }
+        })
+        .collect();
+    if binds > 0 {
+        // Every chat's pages and cache in every chunk, until it is full.
+        kv(&mut |kv| {
+            let mut cache = Vec::new();
+            for at in 0..2 * LIST {
+                for chat in &fleet {
+                    kv_grown(kv, chat.set.id, 1);
                 }
-            })
+                if at % 2 == 0 {
+                    cache.push(idle_cache_tests::shared_set(kv, 9000 + at, chats));
+                }
+            }
+            for ws in cache {
+                kv.release_working_set(ws, kv.retired_through());
+            }
+        });
+    }
+    // Finished chats' cache takes all that stands free, in small sets.
+    let mut token = 9100;
+    let mut fill = || {
+        kv(&mut |kv| {
+            let mut cache = Vec::new();
+            while kv.available_pages() > 0 {
+                token += 1;
+                let pages = (kv.available_pages() as u32).min(5);
+                cache.push(idle_cache_tests::shared_set(kv, token, pages));
+            }
+            for ws in cache {
+                kv.release_working_set(ws, kv.retired_through());
+            }
+        });
+    };
+    if binds > 0 {
+        fill();
+    }
+    // It comes back only with its bind's chunks.
+    let owes = |pid| {
+        if binds > 0 {
+            planner.with_inner(|inner| {
+                inner.procs.get_mut(&pid).unwrap().bind_room =
+                    Some(crate::planner::proc::PendingBind {
+                        singles: binds,
+                        run: 1,
+                        pieces: 0,
+                        pages: binds * LIST,
+                    });
+            });
+        }
+    };
+    let idle = || {
+        let mut pages = 0;
+        kv(&mut |kv| pages = kv.reclaimable_cache_pages_now());
+        pages
+    };
+    // One was put out for nobody who waits: it wants back at once.
+    let put_out = planner.preempt_for_pin_debt(2 * LIST);
+    assert_eq!(put_out.len(), 1);
+    owes(put_out[0]);
+    let (mut cached, mut gone) = (idle(), 0);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let (mut landed, mut moves, mut back, mut filled) = (0, 0, 0, 0);
+    for beat in 0.. {
+        let at = format!("{chats} chats in {room} chunks, beat {beat}");
+        assert!(
+            beat < 600,
+            "{at}, binds {binds}: {} stand, {landed} landed, {moves} moves; {}",
+            fleet.len(),
+            head_end(&planner)
+        );
+        let state = |pid| planner.with_inner(|inner| inner.procs[&pid].state);
+        let stepped = |chat: &Chat| chat.back.is_none_or(|steps| chat.steps < steps);
+        let others: Vec<ProcessId> = (fleet.iter())
+            .filter(|chat| state(chat.pid) == Residency::Resident && stepped(chat))
+            .map(|chat| chat.pid)
             .collect();
-        // One was put out for nobody who waits: it wants back at once.
-        let put_out = planner.preempt_for_pin_debt(2 * LIST);
-        assert_eq!(put_out.len(), 1);
-        for _ in 0..4 {
+        for chat in &mut fleet {
+            let now = state(chat.pid);
+            if now == Residency::Evicting && chat.was == Residency::Resident {
+                moves += 1;
+                owes(chat.pid);
+                assert!(
+                    stepped(chat) || others.is_empty(),
+                    "{at}: brought back and put out before its step, for one that had stepped"
+                );
+            }
+            if now == Residency::Resident && chat.was != Residency::Resident {
+                chat.back = Some(chat.steps);
+                back += 1;
+            }
+            chat.was = now;
+        }
+        if binds > 0 {
+            // For each that came back or waits, its bind's chunks and its
+            // own pages' at most, a chat's cache going entire
+            // ([`idle_cache_tests`]'s bound).
+            let now = idle();
+            gone += cached.saturating_sub(now);
+            cached = now;
+            let off = fleet.iter().filter(|chat| chat.was != Residency::Resident);
+            let asks = back + off.count() as u32;
+            let most = asks * (2 * (binds + 2) + 3) * LIST;
+            assert!(gone <= most, "{at}: {gone} pages of cache for {asks} asks");
+            // Others finish meanwhile: the next to come back finds it full.
+            if back > filled {
+                fill();
+                (filled, cached) = (back, idle());
+            }
+        }
+        let on_card = |fleet: &[Chat]| {
+            2 * fleet
+                .iter()
+                .filter(|chat| state(chat.pid) != Residency::Evicted)
+                .count() as u32
+        };
+        // (a chat on its way back counts: the shard would hold it)
+        lane.pins_refused.clear();
+        if on_card(&fleet) > room {
+            for _ in 0..4 {
+                lane.pins_refused.push_back(::engine::Error::Exhausted {
+                    resource: "kv_pages",
+                    wanted: 1,
+                    available: 0,
+                });
+            }
+        }
+        let before = lane.pins_refused.len();
+        lane.take();
+        refused += before - lane.pins_refused.len();
+        for (pid, answer) in std::mem::take(&mut lane.give_backs) {
+            let chat = fleet.iter_mut().find(|chat| chat.pid == pid).unwrap();
+            let took = usize::from(chat.held.take().is_some());
+            let _ = answer.send(took);
+        }
+        let mut ended = None;
+        let free = room.saturating_sub(on_card(&fleet));
+        for (at, chat) in fleet.iter_mut().enumerate() {
+            if state(chat.pid) != Residency::Resident {
+                continue;
+            }
+            // (a step takes as much as its chat holds)
+            if free >= 2 && beat % 3 == 0 {
+                chat.held = None;
+                drop(planner.fire_in_flight(chat.pid));
+                landed += 1;
+                chat.steps -= 1;
+                if chat.steps == 0 {
+                    ended = Some(at);
+                    break;
+                }
+            } else if chat.held.is_none()
+                && let Ok(lease) = chat.set.fire_lease()
+            {
+                chat.held = Some((planner.fire_held_for_room(chat.pid), lease));
+            }
+        }
+        if let Some(at) = ended {
+            let chat = fleet.remove(at);
+            chat.set.release();
+            planner.unregister(chat.pid);
+            planner.pages_freed();
+        }
+        if fleet.is_empty() {
+            break;
+        }
+        crate::rt::test_clock::advance(std::time::Duration::from_millis(50));
+        planner.tick();
+        for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        let (mut landed, mut moves) = (0, 0);
-        for beat in 0.. {
-            let at = format!("{chats} chats in {room} chunks, beat {beat}");
-            assert!(
-                beat < 600,
-                "{at}: {} stand, {landed} landed, {moves} moves",
-                fleet.len()
-            );
-            let state = |pid| planner.with_inner(|inner| inner.procs[&pid].state);
-            let stepped = |chat: &Chat| chat.back.is_none_or(|steps| chat.steps < steps);
-            let others: Vec<ProcessId> = (fleet.iter())
-                .filter(|chat| state(chat.pid) == Residency::Resident && stepped(chat))
-                .map(|chat| chat.pid)
-                .collect();
-            for chat in &mut fleet {
-                let now = state(chat.pid);
-                if now == Residency::Evicting && chat.was == Residency::Resident {
-                    moves += 1;
-                    assert!(
-                        stepped(chat) || others.is_empty(),
-                        "{at}: brought back and put out before its step, for one that had stepped"
-                    );
-                }
-                if now == Residency::Resident && chat.was != Residency::Resident {
-                    chat.back = Some(chat.steps);
-                }
-                chat.was = now;
-            }
-            let on_card = |fleet: &[Chat]| {
-                2 * fleet
-                    .iter()
-                    .filter(|chat| state(chat.pid) != Residency::Evicted)
-                    .count() as u32
-            };
-            // (a chat on its way back counts: the shard would hold it)
-            lane.pins_refused.clear();
-            if on_card(&fleet) > room {
-                for _ in 0..4 {
-                    lane.pins_refused.push_back(::engine::Error::Exhausted {
-                        resource: "kv_pages",
-                        wanted: 1,
-                        available: 0,
-                    });
-                }
-            }
-            let before = lane.pins_refused.len();
-            lane.take();
-            refused += before - lane.pins_refused.len();
-            for (pid, answer) in std::mem::take(&mut lane.give_backs) {
-                let chat = fleet.iter_mut().find(|chat| chat.pid == pid).unwrap();
-                let took = usize::from(chat.held.take().is_some());
-                let _ = answer.send(took);
-            }
-            let mut ended = None;
-            let free = room.saturating_sub(on_card(&fleet));
-            for (at, chat) in fleet.iter_mut().enumerate() {
-                if state(chat.pid) != Residency::Resident {
-                    continue;
-                }
-                // (a step takes as much as its chat holds)
-                if free >= 2 && beat % 3 == 0 {
-                    chat.held = None;
-                    drop(planner.fire_in_flight(chat.pid));
-                    landed += 1;
-                    chat.steps -= 1;
-                    if chat.steps == 0 {
-                        ended = Some(at);
-                        break;
-                    }
-                } else if chat.held.is_none()
-                    && let Ok(lease) = chat.set.fire_lease()
-                {
-                    chat.held = Some((planner.fire_held_for_room(chat.pid), lease));
-                }
-            }
-            if let Some(at) = ended {
-                let chat = fleet.remove(at);
-                chat.set.release();
-                planner.unregister(chat.pid);
-                planner.pages_freed();
-            }
-            if fleet.is_empty() {
-                break;
-            }
-            crate::rt::test_clock::advance(std::time::Duration::from_millis(50));
-            planner.tick();
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-        }
-        crate::rt::test_clock::stop();
-        assert_eq!(landed, 3 * chats);
-        // Each chat holds two chunks and a step takes two: with one other
-        // there or none, up to two leave for a step, and none twice for one.
-        assert!(moves <= 2 * landed, "{moves} moves for {landed} steps");
     }
-    assert!(refused > 20, "{refused} restores refused");
+    crate::rt::test_clock::stop();
+    assert_eq!(landed, 3 * chats);
+    // Each chat holds two chunks and a step takes two: with one other
+    // there or none, up to two leave for a step, and none twice for one.
+    assert!(moves <= 2 * landed, "{moves} moves for {landed} steps");
+    refused
 }
 
 /// Two restores are refused at once beside held fires: one process gives way
