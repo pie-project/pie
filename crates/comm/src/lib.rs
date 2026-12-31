@@ -1,6 +1,6 @@
 //! `crates/comm`: Collective, P2P, host-collective, stage-scoped EP rendezvous,
-//! GPU-to-GPU (`CudaIpc` / `Nccl`, gated behind the optional `cuda` feature),
-//! and MoE rebalance contracts (Rev 7 §2.3, §3.4).
+//! and GPU-to-GPU contracts (`CudaIpc` / `Nccl`, gated behind the optional
+//! `cuda` feature).
 //!
 //! Strictly acyclic leaf crate: `wasm32-unknown-unknown`-clean by default.
 
@@ -16,7 +16,6 @@ pub mod host;
 pub mod metal_tp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod p2p;
-pub mod rebalance;
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tb_rdma;
@@ -42,9 +41,6 @@ pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verif
 pub use host::{HostClient, HostCoordinator, TransportAddr};
 #[cfg(not(target_arch = "wasm32"))]
 pub use p2p::{LinkTransport, P2pMesh};
-pub use rebalance::{
-    ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
-};
 pub use rendezvous::{EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tb_rdma::{
@@ -55,7 +51,7 @@ pub use wait::{PeerWait, abort_peer_waits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use watchdog::{AbortWatchdog, hard_exit};
 
-/// Errors returned by collective, P2P, rendezvous, and rebalance operations.
+/// Errors returned by collective, P2P and rendezvous operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum CommError {
     #[error("unknown communicator {0:?}")]
@@ -92,7 +88,7 @@ pub enum CommGroupKind {
     /// Device-resident `Stage P-1 -> Stage 0` control/token feedback channel
     /// backing `ControlPlan::Overlay`.
     OverlayFeedback,
-    /// Host-side lightweight coordination channel (EP rendezvous, rebalance, quorum).
+    /// Host-side lightweight coordination channel (EP rendezvous, quorum).
     HostCollective,
 }
 
