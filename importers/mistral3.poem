@@ -99,7 +99,7 @@ def checkpoints(b, s, c):
     if yarn != None:
         stretch["text_config.rope_parameters.original_max_position_embeddings"] = yarn.original
         stretch["text_config.rope_parameters.llama_4_scaling_beta"] = yarn.beta
-    states = dict(stretch, **dict({"model_type": telltale("mistral3" if t != None else "mistral")}, **templated(c, {
+    states = dict(stretch, **dict({"model_type": telltale("mistral3" if t != None or getattr(c, "towered", False) else "mistral")}, **templated(c, {
         "devstral": wording(has = ["Devstral"]),
         "ministral3_3b": INSTRUCT,
         "ministral3_8b": INSTRUCT,

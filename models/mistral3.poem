@@ -240,15 +240,20 @@ CONTEXT = {"devstral_small_24b": 131072, "devstral_small_2_24b": 393216, "minist
 for _size in ["ministral3_3b", "ministral3_8b", "ministral3_14b"]:
     CONTEXT[_size + "_reasoning"] = CONTEXT[_size]
 
-def config(size = "small_3p1_24b", layers = None, kv_dtype = None, dtype = None, **overrides):
+def config(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), context = CONTEXT.get(size))
+    c = sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), context = CONTEXT.get(size))
+    if not vision and getattr(c, "vision", None) != None:
+        # (its release is still one with a tower)
+        c = amended(c, vision = None, towered = True)
+    return c
 
-def model(size = "small_3p1_24b", layers = None, kv_dtype = None, dtype = None, **overrides):
+def model(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where
-    given (reading its checkpoint's first layers), its kv rows at
-    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none, its
-    products computed in the precision `dtype` names."""
-    return mistral3(config(size = size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, **overrides))
+    given (reading its checkpoint's first layers), its vision tower, where
+    the size has one, unless `vision` is false, its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none, its products
+    computed in the precision `dtype` names."""
+    return mistral3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, dtype = dtype, **overrides))
