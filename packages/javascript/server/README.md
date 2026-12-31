@@ -30,6 +30,10 @@ HTTP APIs, which `client.serve` asks in-process ([drivers](https://github.com/pi
 In a browser a load measures nothing of the GPU unless `config` states
 `measure: true`, which takes minutes on a first visit and is kept for the next.
 
+In a browser `server.lost` resolves, with the reason, once the browser has taken
+the GPU from the page: `await server.shutdown()` and another `Server.start` load
+the model anew, or the page is reloaded (with `worker: false`, only that).
+
 In a browser the page must be cross-origin isolated with WebGPU and JSPI, and
 the app serves `@pie-project/server-web`'s `dist` directory (its `drivers/`) with
 its bundle. Serve the `.wasm` files compressed (gzip or brotli): the engine is

@@ -39,6 +39,10 @@ globalThis.__pieHost = {
   fetchShared(driver, name, request) {
     fetchBeside(`${driver}.share/${name}`, request);
   },
+  // The device is gone, for `why`: it never comes back to this page.
+  deviceLost(why) {
+    tellLost(why);
+  },
   // What the engine measured of the device, whole each time: in the order it was handed over.
   keepFile(path, text) {
     profileKept = profileKept
@@ -46,6 +50,9 @@ globalThis.__pieHost = {
       .catch((e) => console.warn(`pie: ${path} is not kept for the next visit: ${e?.message ?? e}`));
   },
 };
+
+let tellLost;
+const lost = new Promise((resolve) => { tellLost = resolve; });
 
 let wasm = null;
 let tick = null;
@@ -264,6 +271,10 @@ export const host = {
   },
   async install(bytes, file) {
     return await driven(bindings.pie_install_program(bytes, file));
+  },
+
+  async lost() {
+    return await lost;
   },
 
   async memoryBytes() {

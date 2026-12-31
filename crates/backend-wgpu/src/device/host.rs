@@ -610,21 +610,30 @@ impl Drop for Poller {
 
 /// In the tab the page polls the device, and resolves what a lost one owed.
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
-pub(crate) struct Poller;
+pub(crate) struct Poller {
+    ended: backend_gpu::ended::Ended,
+}
 
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
 impl Poller {
     pub(crate) fn start(
         _poll: impl FnMut(wgpu::PollType) -> std::result::Result<wgpu::PollStatus, wgpu::PollError>,
-        _lost: super::ctx::Lost,
+        lost: super::ctx::Lost,
         _rule: engine::silence::Rule,
     ) -> Result<Poller> {
-        Ok(Poller)
+        let ended = backend_gpu::ended::Ended::default();
+        let (said, ends) = (lost.clone(), ended.clone());
+        lost.wakes(Box::new(move || {
+            if let Some(Fault::DeviceLost { why, .. }) = said.fault() {
+                ends.tell(&why);
+            }
+        }));
+        Ok(Poller { ended })
     }
 
-    /// The page hears of the device's end from each call.
+    /// Where the device's end is told.
     pub(crate) fn ended(&self) -> backend_gpu::ended::Ended {
-        backend_gpu::ended::Ended::default()
+        self.ended.clone()
     }
 
     pub(crate) fn submitted(&self, _index: wgpu::SubmissionIndex) {}

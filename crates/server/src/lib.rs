@@ -101,7 +101,6 @@ pub mod weights;
 pub use engine::device_ended;
 pub use engine::starting::EMBEDDED_LOG;
 pub use shard::group::DRAIN_GRACE;
-#[cfg(not(target_arch = "wasm32"))]
 pub use shard::group::{FatalFaultGuard, on_fatal_shard_fault};
 #[cfg(not(target_arch = "wasm32"))]
 pub use shard::remote::say_goodbye;

@@ -261,7 +261,8 @@ pub(crate) struct Lost(
     Arc<AtomicBool>,
 );
 
-/// Wakes the poll thread, which ends what a lost device owes.
+/// Wakes the poll thread, which ends what a lost device owes; in the tab,
+/// tells the loss itself.
 type Wake = Box<dyn Fn() + Send + Sync>;
 
 /// What a lost device said, or why it is waited for no longer.
@@ -294,8 +295,8 @@ impl Lost {
         }
     }
 
-    /// Has a loss wake the poll thread by `wake`.
-    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    /// Has a loss call `wake`.
+    #[cfg(feature = "wgpu")]
     pub(crate) fn wakes(&self, wake: Wake) {
         let _ = self.1.set(wake);
     }

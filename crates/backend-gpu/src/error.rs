@@ -394,7 +394,16 @@ impl fmt::Display for Fault {
             Self::DeviceLost { what, why } => write!(
                 f,
                 "DeviceLost: the device was lost (seen at `{what}`: {why}); every call on it fails \
-                 from here, and it is not recovered"
+                 from here, and it is not recovered{}",
+                // (a served process exits for its supervisor; a page stays)
+                if cfg!(target_arch = "wasm32") {
+                    format!(
+                        " [{}] the browser took the GPU from this page; reload the page",
+                        engine::UNSERVED
+                    )
+                } else {
+                    String::new()
+                }
             ),
             Self::GivenUp(why) => write!(f, "{why}"),
             Self::NoDevice { detail } => write!(f, "no GPU device to bind: {detail}"),
