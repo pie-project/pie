@@ -77,6 +77,18 @@ runs:
         /usr/local/cuda/bin/nvcc --version
         echo "PIE_NVCC=/usr/local/cuda/bin/nvcc" >> "$GITHUB_ENV"
 
+    # nvcc's three files beside rustc's crates pass a hosted runner's 16 GB.
+    - if: runner.os == 'Linux' && runner.environment == 'github-hosted' && contains(inputs.features, 'cuda')
+      shell: bash
+      run: |
+        free -g; df -h /
+        sudo swapoff -a || true
+        sudo rm -f /pie.swap
+        sudo fallocate -l 10G /pie.swap
+        sudo chmod 600 /pie.swap
+        sudo mkswap /pie.swap
+        sudo swapon /pie.swap
+
     # The toolkit must match the CUDA 13 ABI backend-cuda's cudarc line pins.
     - if: runner.os == 'Windows' && contains(inputs.features, 'cuda')
       uses: Jimver/cuda-toolkit@v0.2.35
