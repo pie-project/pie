@@ -141,6 +141,10 @@ pub struct Rates {
     /// none) what sizes a fire's work to it. Not one of [`KEYS`], which the
     /// estimate weighs a fire by.
     pub resident_workgroups: Option<f64>,
+    /// The TFLOP/s of the one wide matmul [`Rates::resident_workgroups`] was
+    /// read against, where a load that skips measuring timed it: what sizes
+    /// a prompt's fires there, no curve ([`Rates::gemm_tflops_by_rows`]).
+    pub resident_tflops: Option<f64>,
     /// Prefill attention TFLOP/s (the rectangle's flops, four a query
     /// element a key, as [`Rates::attn_tflops_by_keys`] counts them) of a
     /// step's rows against a longer prefix: `(rows, [(keys, TFLOP/s)])`, the
@@ -255,7 +259,7 @@ pub const MEASURED_BY: &str = "measured_by";
 /// The rates a stored key covers ([`Rates::measured_by`]): every `[rates]`
 /// key of one value a load measures. The curves and the settle carry their
 /// own keys.
-pub const KEYED: [&str; 15] = [
+pub const KEYED: [&str; 16] = [
     "launch_ns",
     "gemm_tflops_by_rows",
     "attn_tflops_by_keys",
@@ -267,6 +271,7 @@ pub const KEYED: [&str; 15] = [
     "workgroups_per_core",
     SUBMIT_WORST_RATIO,
     RESIDENT_WORKGROUPS,
+    RESIDENT_TFLOPS,
     ATTN_BY_ROWS_KEYS,
     "product_ns",
     LANDING,
@@ -348,6 +353,9 @@ pub const ATTN_BY_ROWS_KEYS: &str = "attn_tflops_by_rows_keys";
 /// The `[rates]` key of [`Rates::resident_workgroups`]: measured beside the
 /// estimate's [`KEYS`] on the slang backends.
 pub const RESIDENT_WORKGROUPS: &str = "resident_workgroups";
+
+/// The `[rates]` key of [`Rates::resident_tflops`].
+pub const RESIDENT_TFLOPS: &str = "resident_tflops";
 
 /// The keys a measurement is stated under, each beside the field that holds
 /// it, in the order a profile writes them: the one place a key is named for
@@ -474,6 +482,7 @@ rate_keys! {
     workgroups_per_core: "workgroups_per_core",
     submit_worst_ratio: SUBMIT_WORST_RATIO,
     resident_workgroups: RESIDENT_WORKGROUPS,
+    resident_tflops: RESIDENT_TFLOPS,
     product_ns: "product_ns",
     landing: LANDING,
     attn_tflops_by_rows_keys: ATTN_BY_ROWS_KEYS,

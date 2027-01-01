@@ -62,13 +62,15 @@ pub fn at_load(
             backend_gpu::rates::quiet::<Api>(device, reference)
         },
         |max_submit, stated| measure(device, &tuning, max_submit, stated),
-        || resident_for_skip(device, &tuning, max_submit),
+        || resident_for_skip(device, &tuning, profiles, max_submit),
     )?;
     device.hold_resident(resident);
     if let Some((_, curve)) = chip.rates().gemm_tflops_by_rows.iter().flatten().last()
         && let Some(peak) = curve.iter().map(|&(_, t)| t * 1e3).reduce(f64::max)
     {
         device.hold_matmul_peak(peak);
+    } else if let Some(tflops) = chip.rates().resident_tflops {
+        device.hold_matmul_peak(tflops * 1e3);
     }
     Ok(crate::tuning::Tuning::new(chip)
         .with_resident(resident)
@@ -77,18 +79,25 @@ pub fn at_load(
 
 /// `[rates] resident_workgroups` timed where a load skips measuring and no
 /// layer states it (`backend_gpu::rates::resident_for_skip`): the
-/// workgroups, and the ms it took.
+/// workgroups, and the ms it took. Kept under `profiles` for the next load:
+/// one that is not kept is timed again.
 fn resident_for_skip(
     device: &Context,
     tuning: &crate::tuning::Tuning,
+    profiles: Option<&std::path::Path>,
     max_submit: Option<std::time::Duration>,
 ) -> Result<(f64, u128)> {
     let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = timer();
-    let (resident, peak, ms) =
+    let (rates, ms) =
         backend_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)?;
-    device.hold_matmul_peak(peak);
-    Ok((resident, ms))
+    if let Some(tflops) = rates.resident_tflops {
+        device.hold_matmul_peak(tflops * 1e3);
+    }
+    if let Err(why) = save_rates(device, profiles, &rates) {
+        tracing::warn!(%why, "rates: what the load timed is not kept");
+    }
+    Ok((rates.resident_workgroups.unwrap_or(1.0), ms))
 }
 
 /// The rates of `device` that `stated` lacks (every one where it states

@@ -110,6 +110,16 @@ impl Serve for Api {
             <Self as Serve>::submit_bound(boot),
             boot.measure,
         )?;
+        // No model changes the guest's steps: in the tab their pipelines are
+        // started here, and made while the load goes on. One that times its
+        // kernels yet keeps the device to itself.
+        #[cfg(target_arch = "wasm32")]
+        if boot.measure == engine::rates::Measuring::Skip {
+            let core = device.core();
+            let one = crate::device::pipelines::exact_guest(core.one_segment());
+            let steps = crate::guest::session::Steps::start(core, one)?;
+            *device.core().steps.lock().expect("steps lock poisoned") = Some(steps);
+        }
         Ok((device, tuning))
     }
 
@@ -259,6 +269,10 @@ impl Serve for Api {
         key: &'static str,
     ) -> Result<()> {
         pipelines.get(device, unit, key).map(drop)
+    }
+
+    fn land(pipelines: &Pipelines) -> Result<()> {
+        pipelines.land()
     }
 
     fn sink<'f>(

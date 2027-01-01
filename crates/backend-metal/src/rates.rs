@@ -971,6 +971,7 @@ pub fn measure_keys(
     Ok(Rates {
         landing: None,
         load_width: None,
+        resident_tflops: None,
         stale: None,
         launch_ns: want("launch_ns").then_some(launch),
         gemm_tflops_by_rows: want("gemm_tflops_by_rows").then_some(gemm),

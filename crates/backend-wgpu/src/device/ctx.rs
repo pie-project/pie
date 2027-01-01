@@ -200,6 +200,16 @@ pub(crate) struct Core {
     pub(crate) spent: Mutex<Vec<wgpu::Buffer>>,
 
     pub(crate) poller: host::Poller,
+    /// What each kernel held and not built yet declares
+    /// ([`super::pipelines::Pipelines::hold`]).
+    pub(super) declared: Mutex<std::collections::HashMap<&'static str, super::pipelines::Declared>>,
+    /// The pipelines on their way ([`super::making`]).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) line: Arc<super::making::Line>,
+    /// The guest steps' pipelines started before the load lays anything,
+    /// until the library takes them.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) steps: Mutex<Option<crate::guest::session::Steps>>,
     /// The fires on the queue, and what more it takes.
     pace: super::pace::Pace,
     /// The submissions on the queue not yet seen done ([`Core::submit`]).
@@ -893,6 +903,11 @@ impl Context {
             enabled,
             spent: Mutex::new(Vec::new()),
             poller,
+            declared: Mutex::default(),
+            #[cfg(target_arch = "wasm32")]
+            line: Arc::new(super::making::Line::new()),
+            #[cfg(target_arch = "wasm32")]
+            steps: Mutex::default(),
             pace: Default::default(),
             in_flight: Arc::default(),
             #[cfg(feature = "test-limits")]

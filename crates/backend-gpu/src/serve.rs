@@ -256,13 +256,20 @@ pub trait Serve: GpuApi {
     /// build.
     fn hold(device: &Self::Context, unit: &'static str, key: &'static str) -> Result<()>;
 
-    /// Builds instantiation `key` of `unit` into `pipelines`.
+    /// Builds instantiation `key` of `unit` into `pipelines`, or starts to,
+    /// where a build goes on beside the load ([`Serve::land`]).
     fn build(
         device: &Self::Context,
         pipelines: &Self::Pipelines,
         unit: &'static str,
         key: &'static str,
     ) -> Result<()>;
+
+    /// Ends every build [`Serve::build`] started, or refuses the first that
+    /// failed by its name.
+    fn land(_pipelines: &Self::Pipelines) -> Result<()> {
+        Ok(())
+    }
 
     fn sink<'f>(
         device: &'f Self::Context,
@@ -6060,6 +6067,11 @@ impl<B: Serve> Shell<B> {
         keys.sort_unstable();
         keys.dedup();
         keys
+    }
+
+    /// Ends every kernel's build the load started ([`Serve::land`]).
+    pub fn land_pipelines(&self) -> Result<()> {
+        B::land(&self.pipelines)
     }
 
     /// The engine placed the load's programs: the shell fires from here.

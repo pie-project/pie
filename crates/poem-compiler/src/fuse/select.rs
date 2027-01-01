@@ -28,6 +28,7 @@ use crate::view_layout::ViewLayout;
 /// One compiled pattern alternative paired with its backend [`KernelSpec`].
 /// Its shape is shared with each sub-catalog that keeps the spec, which does
 /// not plan it again.
+#[derive(Clone)]
 struct CompiledAlt {
     spec_idx: usize,
     pat_idx: usize,
@@ -36,6 +37,7 @@ struct CompiledAlt {
 }
 
 /// Active pattern + backend spec catalog indexed by `(anchor_op, anchor_tag)`.
+#[derive(Clone)]
 pub struct CompiledCatalog {
     pub patterns: Vec<PatternSpec>,
     pub specs: Vec<KernelSpec>,

@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::pin::Pin;
 
 use wasm_bindgen::prelude::*;
 
@@ -298,11 +299,15 @@ pub fn pie_boot_lazy(
         #[cfg(not(target_arch = "wasm32"))]
         let _ = profile_text;
         let (config, doc) = crate::engine::parse_config(&config_toml, &profile_path)?;
-        let device = if config.engine {
-            Some(crate::engine::request(doc).await?)
-        } else {
-            None
-        };
+        // Asked for now, and waited for once the model's program is read.
+        let device = config.engine.then(|| {
+            let mut asked = web_std::spawn(crate::engine::request(doc));
+            let device = move || {
+                let asked = web_std::block_on_poll(|cx| Pin::new(&mut asked).poll(cx));
+                asked.map_err(anyhow::Error::from).flatten()
+            };
+            Box::new(device) as boot::Asked
+        });
         let mount = Mount {
             len: len as u64,
             fetch: Box::new(lazy::fetch),

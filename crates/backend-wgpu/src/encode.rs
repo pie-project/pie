@@ -445,9 +445,9 @@ impl Sink<'_> {
             })?);
         }
 
-        let compute = rebased
-            .as_ref()
-            .map_or(&pipeline.pipeline, |rebased| &rebased.pipeline);
+        let compute = pipeline
+            .made(rebased.as_deref())
+            .map_err(|fault| Sink::refuse(fire, fault))?;
         if let Some((set, at)) = timing().then(|| self.frame.timestamp_slot(name)).flatten() {
             self.frame
                 .encode(|encoder| {
