@@ -97,6 +97,15 @@ def read_hf(b, s, c):
     read_mlp3(b, md.obj_score_head, "mask_decoder.pred_obj_score_head")
     read_mlp3(b, md.obj_pointer_proj, "object_pointer_proj")
 
+    for i in range(2):
+        read_conv(b, s.mask_prompt.down_convs[i], "prompt_encoder.mask_embed.conv{}".format(i + 1))
+        read_wb(b, s.mask_prompt.down_lns[i], "prompt_encoder.mask_embed.layer_norm{}".format(i + 1))
+    read_conv(b, s.mask_prompt.proj, "prompt_encoder.mask_embed.conv3")
+
+    if c.video:
+        read_memories(b, s, c)
+
+def read_memories(b, s, c):
     ma = s.mem_attn
     for i, l in enumerate(ma.layers):
         lp = "memory_attention.layers.{}.".format(i)
@@ -137,7 +146,8 @@ def read_hf(b, s, c):
 def checkpoints(b, s, c):
     """The formats a release of the family is read in, onto the model of
     dimensions `c`."""
-    b.leaves_out("what a rough mask is read as a prompt with", ["prompt_encoder.mask_embed."])
+    if not c.video:
+        b.leaves_out("what follows an object through a clip", ["memory_attention.", "memory_encoder.", "memory_temporal_positional_encoding", "temporal_positional_encoding_projection_layer.", "occlusion_spatial_embedding_parameter", "no_object_pointer"])
     return [
         checkpoint(
             "hf",

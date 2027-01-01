@@ -2,7 +2,8 @@
 # 4-stage Hiera hierarchical vision backbone and top-down FPN neck (`vision`),
 # a pixel-shuffle mask upscaler with s0/s1 skip fusion (`mask.upscale`), a
 # Two-Way Transformer mask decoder with hypernetwork, IoU, object-score and
-# pointer heads (`mask.decode`), video memory cross-attention
+# pointer heads (`mask.decode`), the embedding of a rough mask given as a
+# prompt (`mask.embed`), video memory cross-attention
 # (`memory.attend`) and a ConvNeXt memory encoder (`memory.encode`), read from
 # Hugging Face's `Sam2VideoModel` safetensors.
 #
@@ -102,7 +103,8 @@ def mask_decoder(c):
     points, each a row `[x, y, label]` of `prompts` in the model's input
     pixels (label 1 a positive click, 0 a negative one, 2 and 3 a box's
     corners, -1 no point); and its image (`stream` `image`), the frame's
-    embeddings as rows (`image`, row-major). The two-way transformer reads
+    embeddings as rows (`embeddings`, row-major), a mask prompt's
+    (`mask.embed`) added to them where its `mask` is `given`. The two-way transformer reads
     out the tokens' heads (`mask_heads`, a readout row each: the four
     hypernetworks, the IoU and object-score heads and the object pointer,
     each over every row) and the image's rows (`image_tokens`), which
@@ -157,12 +159,13 @@ def mask_decoder(c):
         q = posf.lt(6.0).select(special, sparse).cast()
         q_pe = q
 
-        # The image: its embeddings plus `no_mask` (no mask prompt), and the
-        # position of each row's cell on the `side x side` grid.
+        # The image: its embeddings plus `no_mask` where they carry no mask
+        # prompt, and the position of each row's cell on the `side x side` grid.
         # (the tokens read the whole frame's embeddings in one pass, never
         # cut: its `side x side` cells)
         image = img.input("embeddings", "row", d)
-        k = add_bias(s.no_mask_embed, image)
+        given = fact.switch("mask", "given")
+        k = merge([image.on(given), add_bias(s.no_mask_embed, image.on(~given))])
         ipos = fill_like(image, 0.0) + img.positions().cast(dtype.f32)
         row = (ipos * (1.0 / side)).floor()
         col = ipos - row * float(side)
@@ -461,6 +464,32 @@ def vision_backbone(c):
 
     return module(s, forward)
 
+def mask_prompt(c):
+    """A rough mask as a prompt: of a frame's cells, the 4 x 4 logits of the
+    mask each covers, row-major (the mask an earlier prompt drew, a quarter
+    of the frame a side, clamped to +-32), as the rows a decode's
+    `embeddings` are to have added. Its convolutions halve the mask twice by
+    kernels of their stride, so a cell's row is all a cell reads."""
+    s = struct(
+        down_convs = [conv3d(1, 4, 4, bias = dtype.f32), conv3d(4, 16, 4, bias = dtype.f32)],
+        down_lns = [layernorm(4, eps = c.eps), layernorm(16, eps = c.eps)],
+        proj = conv3d(16, c.dec_dim, 1, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        whole = lambda cv, x: add_bias(cv.bias, ops.linear.matmul_f32(x, cv.w))
+        dots = ops.gather.split_cols(arm.input("mask", "row", 16), [1] * 16)
+        quarters = []
+        for at in [0, 2, 8, 10]:
+            x = ops.gather.concat_cols([dots[at + i] for i in [0, 1, 4, 5]])
+            x = ops.elemwise.gelu(s.down_lns[0](whole(s.down_convs[0], x)), False)
+            quarters.append(ops.gather.split_cols(x, [1] * 4))
+        x = ops.gather.concat_cols([q[ch] for ch in range(4) for q in quarters])
+        x = ops.elemwise.gelu(s.down_lns[1](whole(s.down_convs[1], x)), False)
+        output("mask_prompt", whole(s.proj, x))
+
+    return module(s, forward)
+
 def mask_upscaler(c):
     """SAM's output upscaling: of a frame's cells, its image tokens (what
     `mask.decode` reads out) beside its `high_res` skips, the mask features
@@ -543,24 +572,31 @@ def memory_encoder(c):
     return module(s, forward)
 
 def sam2(c):
-    """The SAM 2.1 of dimensions `c`."""
+    """The SAM 2.1 of dimensions `c`; not `c.video`, its pictures' half alone,
+    without the memories an object is followed through a clip by."""
     s = struct(
         mask_dec = mask_decoder(c),
-        mem_attn = memory_attention(c),
+        mem_attn = memory_attention(c) if c.video else None,
         vision = vision_backbone(c),
         mask_up = mask_upscaler(c),
-        mem_enc = memory_encoder(c),
+        mem_enc = memory_encoder(c) if c.video else None,
+        mask_prompt = mask_prompt(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["mask.decode", "memory.attend", "vision", "mask.upscale", "memory.encode"])
+        memories = ["memory.attend", "memory.encode"] if c.video else []
+        switch("reading", ["mask.decode", "vision", "mask.upscale", "mask.embed"] + memories)
         switch("stream", ["tokens", "image", "memory"])
+        switch("mask", ["none", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         s.mask_dec(reading("mask.decode"))
-        s.mem_attn(reading("memory.attend"))
+        if s.mem_attn != None:
+            s.mem_attn(reading("memory.attend"))
         s.vision(reading("vision"))
         s.mask_up(reading("mask.upscale"))
-        s.mem_enc(reading("memory.encode"))
+        if s.mem_enc != None:
+            s.mem_enc(reading("memory.encode"))
+        s.mask_prompt(reading("mask.embed"))
 
     return program(
         s,
@@ -598,6 +634,7 @@ SIZES = {
         fuser_layers = 2,
         fuser_inter = 1024,
         eps = 1e-6,
+        video = True,
     ),
     # sam2.1-hiera-small: the release's dimensions.
     "small": struct(
@@ -628,6 +665,7 @@ SIZES = {
         fuser_layers = 2,
         fuser_inter = 1024,
         eps = 1e-6,
+        video = True,
     ),
     # sam2.1-hiera-base-plus: the release's dimensions.
     "base_plus": struct(
@@ -658,6 +696,7 @@ SIZES = {
         fuser_layers = 2,
         fuser_inter = 1024,
         eps = 1e-6,
+        video = True,
     ),
     # sam2.1-hiera-large: the release's dimensions.
     "large": struct(
@@ -688,6 +727,7 @@ SIZES = {
         fuser_layers = 2,
         fuser_inter = 1024,
         eps = 1e-6,
+        video = True,
     ),
 }
 
