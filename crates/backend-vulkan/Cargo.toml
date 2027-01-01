@@ -36,7 +36,7 @@ libc = "0.2"
 
 tracing = "0.1"
 
-naga = { version = "30", default-features = false, features = [
+naga = { version = "31", default-features = false, features = [
     "wgsl-in",
     "spv-out",
 ], optional = true }

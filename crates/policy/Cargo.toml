@@ -11,12 +11,12 @@ guest = ["dep:wit-bindgen"]
 host = ["dep:wasmtime", "dep:imbl", "dep:wit-component"]
 
 [dependencies]
-wit-bindgen = { version = "0.58", default-features = false, features = ["macros", "realloc"], optional = true }
-wasmtime = { version = "49.0.2", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "parallel-compilation"], optional = true }
-imbl = { version = "5", optional = true }
+wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"], optional = true }
+wasmtime = { version = "52.0.1", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "parallel-compilation"], optional = true }
+imbl = { version = "7", optional = true }
 # Makes a policy built as a core module (PLEX 1.1 policies target
 # wasm32-unknown-unknown) the component it carries the type of.
-wit-component = { version = "0.251", optional = true }
+wit-component = { version = "0.264", optional = true }
 
 # iOS, iPadOS, visionOS, tvOS and watchOS give an app no executable memory.
 [target.'cfg(all(target_vendor = "apple", not(target_os = "macos")))'.dependencies]
