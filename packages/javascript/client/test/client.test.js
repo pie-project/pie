@@ -151,3 +151,27 @@ test('what a process sends before the client listens arrives, and its end is fin
     assert.deepEqual(await process.recv(), { event: 'error', value: 'it broke' });
     await assert.rejects(process.recv(), /has ended/);
 });
+
+test('bytes go out as msgpack bin, from a Buffer or a bare Uint8Array', async () => {
+    const client = new PieClient('ws://127.0.0.1:8080');
+    const sent = [];
+    client.ws = {
+        readyState: client.Socket.OPEN,
+        send: (data) => {
+            const msg = msgpack.decode(data);
+            sent.push(msg);
+            client.pendingRequests.get(msg.corr_id)?.resolve({ ok: true, result: 'p' });
+        },
+    };
+    const data = new Uint8Array(300 * 1024).map((_, i) => i % 251).subarray(1);
+    for (const bytes of [data, Buffer.from(data)]) {
+        sent.length = 0;
+        await client._transferFile('p', bytes);
+        await client.launchProcess('q', {}, true, { a: bytes });
+        const launch = sent.pop();
+        assert.ok(sent.every((msg) => Buffer.isBuffer(msg.chunk_data)));
+        assert.deepEqual(new Uint8Array(Buffer.concat(sent.map((msg) => msg.chunk_data))), data);
+        assert.ok(Buffer.isBuffer(launch.files.a));
+        assert.deepEqual(new Uint8Array(launch.files.a), data);
+    }
+});
