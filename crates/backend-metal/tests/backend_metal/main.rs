@@ -75,6 +75,7 @@ mod a_tiled_rope_turns_each_channel_at_its_own_angle;
 mod a_transpose_answers_the_host_reference;
 mod a_voxel_attends_the_box_around_it;
 mod a_weight_in_block_codes_multiplies_as_stored;
+mod an_adapter_corrects_its_rows_at_any_shape;
 mod an_airborne_pass_samples_its_own_row;
 mod an_arctangent_answers_the_host_s;
 mod an_attention_over_spans_answers_its_host_reference;
