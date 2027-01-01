@@ -17,6 +17,6 @@
     "msgpack-lite": "^0.2.4"
   },
   "devDependencies": {
-    "ws": "^8.23.3"
+    "ws": "^8.23.4"
   }
 }
