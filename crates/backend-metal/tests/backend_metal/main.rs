@@ -39,6 +39,7 @@ mod a_blocked_rope_turns_each_section_at_its_own_ladder;
 mod a_carried_convolution_answers_the_whole_clips;
 mod a_catalog_load_times_no_dense_curve;
 mod a_channel_attention_answers_its_host_reference;
+mod a_clip_reads_its_group_s_words_wherever_its_lane_lies;
 mod a_clip_too_small_to_mirror_is_refused;
 mod a_convolution_answers_its_host_reference;
 mod a_damaged_weight_read_where_it_lies_is_refused;
