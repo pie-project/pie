@@ -25,10 +25,10 @@ dependencies = [
 
 [project.optional-dependencies]
 build = [
-    "componentize-py>=0.25,<0.26",
+    "componentize-py>=0.25,<0.27",
 ]
 dev = [
-    "componentize-py>=0.25,<0.26",
+    "componentize-py>=0.25,<0.27",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "mypy>=2.3.1",
