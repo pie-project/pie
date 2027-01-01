@@ -69,12 +69,15 @@ def checkpoints(b, s, c):
 
 def precisions(target, c):
     """What of the family is stored otherwise than an import stores it."""
+    # The token table is half of the base size's weights: coded as its layers are.
+    rules = {"text.tok_embed": target}
     # A width the codes' groups of 64 do not tile stays as it is.
-    return {
+    rules.update({
         "{}.layers.*.fc*.w".format(tower): compute(target)
         for tower, inter in [("text", c.t_inter), ("vision", c.v_inter)]
         if inter % 64 != 0
-    }
+    })
+    return rules
 
 # The file that answers for it.
 serves = "embed.wasm"
