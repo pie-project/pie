@@ -1,60 +1,45 @@
 # Models
 
-Each `.poem` file here is a model family, written in Starlark against
-[`crates/poem`](../crates/poem). Shared helpers are in [`lib/`](lib). How a
-release's checkpoint maps onto a family is in
-[`importers/<family>.poem`](../importers). A model states no chat format; its
-[driver](../drivers/README.md) does.
+Each `.poem` file defines a model family in Starlark against
+[`crates/poem`](../crates/poem). Shared helpers live in [`lib/`](lib), and
+checkpoint importers live in [`importers/<family>.poem`](../importers). Models
+do not define chat templates; [drivers](../drivers/README.md) do.
 
-A family defines:
+## Exports
 
 | Name | Purpose |
 |---|---|
-| `def model(size = ..., ...)` | The program its arguments name (`--arch qwen3.poem -a size=8b`; `[model] arch` and `args`) |
-| `def config(size = ..., ...)` | The dimensions `model` is built from; `-a hidden=256` overrides one field of the size |
-| `CONTEXT` | The longest context each size's release serves |
-| `SIZES` | Each size's dimensions, by the name `-a size=` gives it (`0p6b`, `v4p1_flash`: `p` for a point) |
-| `TOKENIZER` | The tokenizer and its special tokens |
-| `media.image(...)` | How the host resizes and patches pictures (vision models) |
+| `def model(size = ..., ...)` | Program definition (`--arch qwen3.poem -a size=8b`; `[model] arch` and `args`) |
+| `def config(size = ..., ...)` | Dimensions used by `model`; `-a hidden=256` overrides individual fields |
+| `CONTEXT` | Max context length per size |
+| `SIZES` | Dimension presets keyed by `-a size=` (`0p6b`, `v4p1_flash`, `p` = decimal point) |
+| `TOKENIZER` | Tokenizer spec and special tokens |
+| `media.image(...)` | Image resize and patching rules (vision models) |
 
-`dtype`, on an op or a layer, is the precision it **computes** in: `bf16`,
-`f32`, or one that quantizes its activations (`e4m3tile128a8`). Unstated, it
-is the deployment's: bf16, or the float the model is asked for, as it is
-imported and as it is served (`-a dtype=f32`), which an engine lacking kernels
-for it refuses. In f16 a model computes only where its program takes f16
-throughout and keeps no kv (F5-TTS, DINOv3): another is refused, as it is read,
-by the line of the program that does not take it (``input `mel` is f32, bf16 or
-i32, not F16``), or as it is loaded, by the op with no f16 kernel. What a
-weight is stored at is the `.zt`'s to say. A family whose releases quantize
-activations takes `dtype` (and `experts_dtype`) as arguments; an import fills
-them in from the release.
+## Precision & defaults
 
-`kv_dtype` (`-a kv_dtype=e4m3`) is the dtype the kv is kept at: a `state` stating
-none is kept at it, so a model with a kv is asked it whether its `model(...)`
-takes the argument or not. How the rows are packed is the host's to pick.
-
-How an import to a target (`ztensor import --precision`) stores a family's
-weights is in its importer, as `precisions(target, c)`: only what departs from
-the default, by path.
-
-```python
-def precisions(target, _c):
-    return {"embed": target, "tower.**": compute(target)}
-```
-
-An importer also names the driver that answers for the family, as `serves =
-"chatml.wasm"` (or `def serves(c)` where sizes differ): a `.zt` carries it
-beside its `.poem`, so `--weights` alone serves it.
-
-By default a layer's products and the routed experts take the target; tables,
-heads, routers, what stands once and an optional part stay at the compute
-dtype. `text_encoder(target)` (`importers/lib/stored.poem`), said of a text
-encoder's weights, holds its layers at 8 bits where they weigh over 2 GiB in
-bf16.
+- **Compute dtype (`dtype`)**: Precision ops compute in (`bf16` default, `f32`
+  via `-a dtype=f32`, or quantized activations like `e4m3tile128a8`). `f16` is
+  supported only on models without KV cache that accept `f16` end-to-end
+  (e.g., F5-TTS, DINOv3). Weight storage precision is determined by the `.zt`
+  artifact.
+- **KV cache dtype (`kv_dtype`)**: Set via `-a kv_dtype=e4m3` (applies to any
+  untyped KV `state`, even if `model(...)` does not take the argument).
+- **Import precision (`precisions(target, c)`)**: Defined in the importer to
+  override `ztensor import --precision` per weight path (default: layer
+  projections and routed experts use `target`; embeddings, heads, routers, and
+  optional parts stay at compute dtype):
+  ```python
+  def precisions(target, _c):
+      return {"embed": target, "tower.**": compute(target)}
+  ```
+- **Default driver (`serves`)**: Importers set `serves = "chatml.wasm"` (or
+  `def serves(c)`), embedded into the `.zt` so `pie-server --weights` works
+  without `--driver`.
 
 ## Write a model
 
-Two files, no build. This is Qwen 3 0.6B whole, `models/tiny.poem`:
+Two files, no build step. Minimal Qwen 3 0.6B (`models/tiny.poem`):
 
 ```python
 load("./lib/elemwise.poem", "residual_add")
@@ -87,20 +72,12 @@ def model(layers = 28):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs, inputs.positions())
-        # `.read()`: only the rows a request reads out.
         output("logits", ops.linear.lm_head(s.norm(y.read()), s.embed))
 
     return program(s, forward, meta = {"format": "qwen3"})
 ```
 
-`s` holds what the model keeps: its weights, named by their place in it
-(`layers.3.attn.q`), and its `state`, a sequence's rows. `forward` computes
-over the rows of every request at once; a weight takes part once it is cast
-(`w.cast(dtype.f32)`). What states no dtype, a weight, an input, a state or a
-cast (`x.cast()`), is of the one the program computes in; a kv, of the
-deployment's: bf16, or f32 where the program is asked for f32.
-
-And how a release's tensors land in it, `importers/tiny.poem`:
+Matching importer (`importers/tiny.poem`):
 
 ```python
 load("./lib/codec.poem", "read_weight")
@@ -139,49 +116,35 @@ def checkpoints(b, s, c):
     )]
 ```
 
-`c` is what the model file's `config(...)` returns, where it has one, and in
-`c.args` the arguments the model was opened with.
-`recognizes` tells the checkpoint from others by the tensors it holds;
-`states` is what its `config.json` has to say, for what no shape shows.
-
-What may be called is listed by `ztensor words` (`ztensor words x.` for a
-value's methods, `inputs.`, `ops.attn.`, `b.` for an importer's reads);
-[`lib/nn.poem`](lib/nn.poem) has the layers. [`apertus.poem`](apertus.poem)
-is a small model with something of its own, and sizes.
-
-Then, with `PIE_MODELS_DIR` naming this directory:
+Check, import, and verify against the CPU reference (with `PIE_MODELS_DIR` set):
 
 ```bash
-ztensor check qwen3-0.6b --arch tiny.poem      # says what does not fit
+ztensor check qwen3-0.6b --arch tiny.poem
 ztensor import qwen3-0.6b --arch tiny.poem -o tiny.zt
 pie-server --engine cpu --arch tiny.poem -a dtype=f32 --weights tiny.zt --driver chatml.wasm
 ```
 
-The `cpu` engine is the slow, plain reference: check the model there first.
-`/v1/completions` with `"prompt": [token ids]` and `"prompt_logprobs": 5`
-answers each prompt token's likeliest five, to hold against
-`log_softmax(model(ids).logits)` in Transformers at f32: at `-a dtype=f32`
-they agree to about a thousandth. Leave it out to
-serve in bf16.
+- Run `ztensor words` (`x.`, `inputs.`, `ops.attn.`, `b.`) to inspect available
+  built-ins; see [`lib/nn.poem`](lib/nn.poem) and [`apertus.poem`](apertus.poem)
+  for reference.
+- Verify numerical parity on `cpu` with `-a dtype=f32` via `/v1/completions`
+  (`"prompt": [token_ids]`, `"prompt_logprobs": 5`).
 
-## Where Pie looks
+## Lookup order
 
-- `share/pie/models` beside the executable, or this directory in a checkout.
-- `PIE_MODELS_DIR` replaces it.
-- `[runtime] models_dir` (or `ztensor --models-dir`) adds an overlay that
-  overrides or extends it.
+1. `share/pie/models` next to the binary (or `models/` in a source checkout).
+2. `PIE_MODELS_DIR` replaces the default directory.
+3. `[runtime] models_dir` / `ztensor --models-dir` overlays additional or
+   modified files on top.
 
 ## Naming
 
-`{family}{gen}[_{qualifier}].poem`, lowercase `a-z0-9_`, flat (only `lib/` is
-a subdirectory). Names are stable keys: a `.zt` names its file and arguments, an overlay its file.
+`{family}{gen}[_{qualifier}].poem`, lowercase `a-z0-9_`, flat (only `lib/` is a
+subdirectory). File names are stable keys stored in `.zt` artifacts.
 
-- Generation attaches directly: `llama4`, `qwen25`, `flux2`. No `1` on the
+- Attach generation directly (`llama4`, `qwen25`, `flux2`); omit `1` on the
   first generation (`flux`, `inkling`).
-- `_` only for compound names (`gpt_oss`), letter series (`kimi_k3`), and
+- Use `_` only for compound names (`gpt_oss`), letter series (`kimi_k3`), and
   qualifiers (`_moe`, `_vl`, `_next`).
-- Lineage first, so siblings sort together: `qwen25_vl`, `glm5_next`.
-- No default suffixes (`qwen3`, not `qwen3_dense`), and no category tags
-  unless they separate graphs in one generation (`qwen3` vs `qwen3_vl` vs
-  `qwen3_embed`) or are part of the name (`z_image`).
-- Sizes and editions are `SIZES` keys, not package names.
+- Keep lineage first so siblings sort together (`qwen25_vl`, `glm5_next`).
+- Omit default suffixes (`qwen3`, not `qwen3_dense`); keep sizes in `SIZES`.
