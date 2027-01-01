@@ -171,7 +171,8 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
     load_catalog_with_overlay(target, configured.as_deref())
 }
 
-/// Builds a [`CompiledCatalog`] for `target` with an optional explicit `kernels_dir` overlay.
+/// Loads the retained built-in catalog for `target`, compiling afresh when
+/// a native Starlark build has a `kernels_dir` overlay.
 #[must_use]
 pub fn load_catalog_with_overlay(
     target: &str,
@@ -180,21 +181,16 @@ pub fn load_catalog_with_overlay(
     if reference_floor_enabled() {
         return empty_catalog();
     }
-    #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
-    {
-        let _ = kernels_dir;
-        builtin_catalog(target)
-    }
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-    {
+    if let Some(root) = kernels_dir {
         let mut patterns = builtin_patterns(target).to_vec();
-        let specs_base = builtin_specs(target).to_vec();
-        let mut specs = specs_base;
-        if let Some(root) = kernels_dir {
-            overlay_user_dir(root, target, &mut patterns, &mut specs);
-        }
-        CompiledCatalog::compile(patterns, specs)
+        let mut specs = builtin_specs(target).to_vec();
+        overlay_user_dir(root, target, &mut patterns, &mut specs);
+        return CompiledCatalog::compile(patterns, specs);
     }
+    #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
+    let _ = kernels_dir;
+    builtin_catalog(target)
 }
 
 /// Builds a [`CompiledCatalog`] covering every built-in pattern.
