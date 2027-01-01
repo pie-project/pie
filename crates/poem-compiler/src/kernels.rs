@@ -2941,6 +2941,7 @@ kernel(
                     cached_gbps: None,
                     rows_vec: false,
                     tcgen05: false,
+                    tensor_ops: false,
                     warp_block_scale: true,
                     max_cluster: 8,
                 },

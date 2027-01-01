@@ -1,5 +1,5 @@
-// Where an adapter's planes lie, and the correction of rows no one adapter
-// is of.
+// What the corrections of `lora.metal` and `lora_mpp.metal` share: where an
+// adapter's planes lie, and the correction of rows no one adapter is of.
 
 // One GPU address per adapter id: where that adapter's plane of a bank lies
 // (an `Adapter` slot or zero plane).

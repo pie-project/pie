@@ -671,9 +671,14 @@ def _metal_lora_shrink_expand(call, dev):
     scaling = call.attr("scaling", 1.0)
     # The rows a threadgroup corrects at once: as many as its memory holds the
     # ranks of (`kLoraWaist`).
+    source = "lora.metal"
     held = 32 if rank <= 128 else 16 if rank <= 256 else 8
+    if dev.tensor_ops and dt != dtype.f32 and rank <= 256 and in_w % 64 == 0 and out_w % 32 == 0:
+        source = "lora_mpp.metal"
+        entry = {dtype.bf16: "lora_correct_mpp_bf16", dtype.f16: "lora_correct_mpp_f16"}.get(dt)
+        held = 64 if rank <= 64 else held
     return launch(
-        source = "lora.metal",
+        source = source,
         entry = entry,
         grid = [1, (rows + held - 1) // held, 1],
         block = [256, 1, 1],
