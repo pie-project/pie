@@ -1,6 +1,6 @@
 {
   "name": "@pie-project/client",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "JavaScript client for Pie",
   "type": "module",
   "main": "src/index.js",
