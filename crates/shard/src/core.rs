@@ -1651,6 +1651,10 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         std::mem::take(&mut *self.events.lock().unwrap())
     }
 
+    fn idle_pressure(&mut self, release: &dyn Fn() -> bool) -> Option<(f64, bool)> {
+        self.vm_pool.idle_pressure(&mut self.driver, release)
+    }
+
     fn set_event_sink(&mut self, sink: EventSink) {
         *self.sink.lock().unwrap() = Some(sink);
     }

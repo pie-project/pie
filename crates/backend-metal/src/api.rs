@@ -690,6 +690,10 @@ impl Engine for Metal {
         Some(std::sync::Arc::new(crate::device::Context::host_room))
     }
 
+    fn idle_only_yield(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     #[cfg(target_os = "macos")]
     fn own_memory_in_use(&self) -> Option<u64> {
         self.shell.as_ref()?.own_memory_in_use()

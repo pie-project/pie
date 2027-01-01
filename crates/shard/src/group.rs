@@ -1622,6 +1622,17 @@ impl ShardGroup {
         self.eta_shard_mut().settle_frame(ticket)
     }
 
+    pub fn idle_pressure(&self, release: &dyn Fn() -> bool) -> Option<(f64, bool)> {
+        self.shards
+            .values()
+            .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {
+                crate::Transport::Local(core) => core.idle_pressure(release),
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::Transport::Loopback(_) | crate::Transport::Remote(_) => None,
+            })
+            .reduce(|(a, done_a), (b, done_b)| (a.max(b), done_a && done_b))
+    }
+
     #[must_use]
     pub fn fire_ceiling(&self) -> Option<FireCeiling> {
         if self.spec.is_solo() {

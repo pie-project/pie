@@ -15,6 +15,13 @@ use fire::{PendingFireQueue, PendingFires, PipelineFailure};
 /// closed. What `pipeline.speculation-advised` reads.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether no process has work outstanding: no pipeline open (each parks
+/// or closes once its process has nothing in flight).
+#[must_use]
+pub fn none_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed) == 0
+}
+
 /// Forgets the boot's programs, claims and fires, for
 /// [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
