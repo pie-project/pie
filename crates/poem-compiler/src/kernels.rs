@@ -7,8 +7,9 @@
 //! On native targets, user drop-ins under `<kernels_dir>/<target>/` are
 //! parsed once at startup and overlaid on top (restart-only activation; no file-watcher).
 
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use poem_ir::{KernelSpec, PatternSpec, SpecTable};
 
@@ -117,21 +118,23 @@ pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
     builtin(target).map_or(&[], |held| &held.specs)
 }
 
-/// Retains a compiled built-in catalog per target and returns a clone
-/// (no disk I/O, zero Starlark runtime).
+/// Builds a [`CompiledCatalog`] from the built-in tables for `target` alone
+/// (no disk I/O, zero Starlark runtime): compiled once a process, which a
+/// load asks for several times over.
 #[must_use]
 pub fn builtin_catalog(target: &str) -> CompiledCatalog {
-    static CATALOGS: LazyLock<Mutex<BTreeMap<String, CompiledCatalog>>> =
-        LazyLock::new(Default::default);
-    let mut held = CATALOGS.lock().expect("kernel catalog lock poisoned");
-    held.entry(target.to_owned())
-        .or_insert_with(|| {
-            CompiledCatalog::compile(
-                builtin_patterns(target).to_vec(),
-                builtin_specs(target).to_vec(),
-            )
-        })
-        .clone()
+    static COMPILED: std::sync::Mutex<std::collections::BTreeMap<String, CompiledCatalog>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut compiled = COMPILED.lock().expect("the catalogs' lock is poisoned");
+    if let Some(catalog) = compiled.get(target) {
+        return catalog.clone();
+    }
+    let catalog = CompiledCatalog::compile(
+        builtin_patterns(target).to_vec(),
+        builtin_specs(target).to_vec(),
+    );
+    compiled.insert(target.to_string(), catalog.clone());
+    catalog
 }
 
 /// Returns `true` when the `--no-kernels` Reference Floor mode is active via

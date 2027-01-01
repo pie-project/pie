@@ -862,15 +862,11 @@ fn least_work(
     bottom: u32,
     top: u32,
 ) -> Option<Tactic> {
-    let of = |t: Tactic| [bottom, top].map(|rows| Shaped::of(target, t, planes, rows));
-    (among.iter().copied())
-        .filter(|&t| {
-            (among.iter()).all(|&other| {
-                let [low, high] = of(other);
-                let [b, p] = of(t);
-                b.within(low) && p.within(high)
-            })
-        })
+    let of = |&t: &Tactic| [bottom, top].map(|rows| Shaped::of(target, t, planes, rows));
+    let works: Vec<[Shaped; 2]> = among.iter().map(of).collect();
+    (among.iter().zip(&works))
+        .filter(|(_, [b, p])| (works.iter()).all(|&[low, high]| b.within(low) && p.within(high)))
+        .map(|(&t, _)| t)
         .min_by_key(|t| rows_a_workgroup(target, t))
 }
 

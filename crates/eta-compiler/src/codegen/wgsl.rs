@@ -448,6 +448,78 @@ pub fn step_module(entry: &str, call: &str) -> String {
     source
 }
 
+/// `source`, a module [`step_module`] wrote, with only the declarations
+/// `entry` reaches by name. Each starts at its line's first column, and what
+/// it holds is indented or closes it.
+#[must_use]
+pub fn reached(source: &str, entry: &str) -> String {
+    let mut items: Vec<(Option<&str>, &str)> = Vec::new();
+    let mut from = 0;
+    let mut at = 0;
+    let mut attributes = false;
+    for line in source.split_inclusive('\n') {
+        let starts = line.starts_with(|c: char| c.is_ascii_alphabetic() || c == '@');
+        if starts && !attributes {
+            items.push((None, &source[from..at]));
+            from = at;
+        }
+        if starts {
+            attributes = declared_name(line).is_none();
+        }
+        at += line.len();
+    }
+    items.push((None, &source[from..]));
+    for (name, text) in &mut items {
+        *name = code(text).find_map(declared_name);
+    }
+    let named: alloc::collections::BTreeMap<&str, usize> = (items.iter().enumerate())
+        .filter_map(|(at, (name, _))| Some(((*name)?, at)))
+        .collect();
+    let mut kept = alloc::vec![false; items.len()];
+    let mut reached: Vec<usize> = named.get(entry).copied().into_iter().collect();
+    while let Some(at) = reached.pop() {
+        if core::mem::replace(&mut kept[at], true) {
+            continue;
+        }
+        let words = code(items[at].1)
+            .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
+        reached.extend(words.filter_map(|word| named.get(word).copied()));
+    }
+    let lines = (items.iter().zip(&kept))
+        .filter(|(_, kept)| **kept)
+        .flat_map(|((_, text), _)| code(text));
+    lines.flat_map(|line| [line, "\n"]).collect()
+}
+
+/// The lines of `text` with its comments dropped.
+fn code(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(|line| line.split("//").next().unwrap_or(line).trim_end())
+        .filter(|line| !line.is_empty())
+}
+
+/// The name `line` declares, where it starts a declaration.
+fn declared_name(line: &str) -> Option<&str> {
+    let at = ["fn ", "var", "const ", "struct ", "alias "]
+        .into_iter()
+        .filter_map(|word| {
+            let at = line.find(word)?;
+            line[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c == ' ')
+                .then_some(at + word.len())
+        })
+        .min()?;
+    let rest = line[at..].trim_start();
+    let rest = match rest.strip_prefix('<') {
+        Some(space) => space.split_once('>')?.1.trim_start(),
+        None => rest,
+    };
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
+    (end > 0).then_some(&rest[..end])
+}
+
 fn wrap_step(source: &mut String, entry_name: &str, call: &str) {
     source.push_str("\n@compute @workgroup_size(");
     let _ = write!(source, "{WORKGROUP}");
@@ -519,13 +591,43 @@ pub fn emit_launch_steps(
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNTIME, emit_launch_steps, step_calls, step_module};
+    use super::{RUNTIME, emit_launch_steps, reached, step_calls, step_module};
     use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
     use crate::plan::Dimension;
     use alloc::vec;
     use alloc::vec::Vec;
     use eta_ir::op::tags;
     use eta_ir::types::Dtype;
+
+    /// What a step's module keeps is what its entry reaches: the same
+    /// functions and variables naga finds reached in the whole.
+    #[test]
+    fn a_module_cut_to_its_entry_loses_nothing_it_reaches() {
+        let parsed = |source: &str| {
+            let module = naga::front::wgsl::parse_str(source).expect("a step's module parses");
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("a step's module validates");
+            let entry = info.get_entry_point(0);
+            let mut used: Vec<_> = (module.global_variables.iter())
+                .filter(|(at, _)| !entry[*at].is_empty())
+                .map(|(_, var)| var.name.clone())
+                .collect();
+            used.sort();
+            (used, module.functions.len())
+        };
+        for call in step_calls() {
+            let whole = step_module("main", &call);
+            let cut = reached(&whole, "main");
+            let ((used, all), (kept, few)) = (parsed(&whole), parsed(&cut));
+            assert_eq!(used, kept, "{call}");
+            assert!(few < all, "{call}");
+            assert!(cut.len() * 2 < whole.len(), "{call}");
+        }
+    }
 
     fn value(dims: &[Dimension]) -> LaunchPlanValue {
         LaunchPlanValue {

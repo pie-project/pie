@@ -231,7 +231,7 @@ pub fn keys_at(max_submit: Option<std::time::Duration>) -> Vec<&'static str> {
 /// timed by `measure` and saved to `save`. Beside it, the workgroups the
 /// device holds at once: as the profile states them, or, where the load
 /// skips measuring and none does, timed by `time_resident` (milliseconds,
-/// stored nowhere, marked timed in the profile's `tuned`). A stale key's
+/// marked timed in the profile's `tuned`). A stale key's
 /// figure serves until the export round or `pie-tune` measures it: its step
 /// needs device buffers of its own, which nothing lays after ready. One
 /// timed on a busy device (`profile::rates::Rates::busy`) is measured again
@@ -335,7 +335,7 @@ pub fn resolve_at_load(
                 ms,
                 "rates: `[rates] {}` timed despite measure = false (no layer states it, and the \
                  device states no count a guest step's grid can stride over): a {}-row matmul of \
-                 width {} against one workgroup of it, single fires; stored nowhere",
+                 width {} against one workgroup of it, single fires",
                 profile::rates::RESIDENT_WORKGROUPS,
                 RESIDENT_ROWS,
                 RESIDENT_SHAPE
@@ -3290,6 +3290,7 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
         kernel_curves: None,
         dense_settled: Vec::new(),
         resident_workgroups: resident,
+        resident_tflops: None,
         // How much slower the device ran than its own measurements said:
         // like frames' drift, the clock's swing and its sustained drop
         // (`Rig::drift`, `sustained`): the margin a serving step's estimate
@@ -4559,15 +4560,16 @@ const RESIDENT_DEPTH_LEAST: u32 = 256;
 /// and depth), and the same kernel shrunk to one workgroup over the same
 /// depth ([`resident_workgroups`], the rates step's own reading), each by
 /// single fires ([`ROUNDS`] of them, the median), every fire admitted under
-/// `max_submit` where the platform states one. Milliseconds; stored
-/// nowhere. The workgroups, that matmul's flops a ns, and the ms it took.
+/// `max_submit` where the platform states one. Milliseconds. The workgroups
+/// and that matmul's rate, keyed by the kernels they were timed by
+/// ([`crate::stored`]), and the ms it took.
 pub fn resident_for_skip<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
     tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
-) -> Result<(f64, f64, u128)> {
+) -> Result<(Rates, u128)> {
     let started = crate::Instant::now();
     let mut rig = Rig::<B>::new(device, max_submit);
     rig.quick = true;
@@ -4598,7 +4600,21 @@ pub fn resident_for_skip<B: Serve, T: Tactics + ?Sized>(
     let curve = [(RESIDENT_ROWS, peak)];
     let resident = resident_workgroups(&mut rig, tactics, tier, timer, &curve, w, launch);
     rig.release();
-    Ok((resident?, peak, started.elapsed().as_millis()))
+    let fired = rig.take_fired();
+    let keyed = [
+        profile::rates::RESIDENT_WORKGROUPS,
+        profile::rates::RESIDENT_TFLOPS,
+    ]
+    .into_iter()
+    .map(|key| Ok((key.to_string(), crate::stored::by(B::TARGET, key, &fired)?)))
+    .collect::<Result<Vec<_>>>()?;
+    let rates = Rates {
+        resident_workgroups: Some(resident?),
+        resident_tflops: Some(peak / 1e3),
+        measured_by: Some(keyed),
+        ..Rates::default()
+    };
+    Ok((rates, started.elapsed().as_millis()))
 }
 
 /// The device's clock read off its reference kernel ([`crate::submit::Probe`],

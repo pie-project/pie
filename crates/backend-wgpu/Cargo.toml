@@ -60,6 +60,9 @@ wgpu = { version = "30", default-features = false, features = [
     "webgpu",
     "fragile-send-sync-non-atomic-wasm",
 ], optional = true }
+wasm-bindgen = { version = "0.2.127", optional = true }
+wasm-bindgen-futures = { version = "0.4.77", optional = true }
+js-sys = { version = "0.3.104", optional = true }
 
 [dev-dependencies]
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
@@ -86,6 +89,9 @@ test-limits = ["backend-gpu/test-limits"]
 fault-injection = ["backend-gpu/fault-injection"]
 wgpu = [
     "dep:wgpu",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
     "dep:naga",
     "dep:ash",
     "dep:windows",

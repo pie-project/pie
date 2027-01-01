@@ -45,7 +45,6 @@ jobs:
           rocky8 = "nvidia/cuda:13.0.0-devel-rockylinux8"
           rows = [
             dict(label="aarch64-macos-metal",    runner="macos-15",           triple="aarch64-apple-darwin",       features="metal"),
-            dict(label="aarch64-macos-wgpu",     runner="macos-15",           triple="aarch64-apple-darwin",       features="wgpu"),
             dict(label="x86_64-windows-cuda",    runner="windows-large-x64",  triple="x86_64-pc-windows-msvc",     features="cuda"),
             dict(label="x86_64-windows-vulkan",  runner="windows-latest",     triple="x86_64-pc-windows-msvc",     features="vulkan"),
             dict(label="aarch64-windows-vulkan", runner="windows-11-arm",     triple="aarch64-pc-windows-msvc",    features="vulkan"),

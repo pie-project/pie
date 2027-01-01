@@ -403,6 +403,8 @@ impl<B: GpuApi> Weights<B> {
             let mut sink = Landing {
                 store: &mut store,
                 device,
+                staged: 0,
+                landing: None,
                 places: &places,
                 index: &index,
                 landed: vec![false; places.len()],
@@ -411,6 +413,7 @@ impl<B: GpuApi> Weights<B> {
                 .streaming()
                 .sink(&mut sink)
                 .run()?;
+            sink.settle()?;
             // Each plane's host copy was freed as it landed; the pages go
             // back before the pool and its spans are reserved beside them.
             engine::memory::return_freed_heap();
@@ -1207,12 +1210,20 @@ fn places(trace: &Trace, layout: &Layout) -> Result<Vec<Place>> {
     Ok(out)
 }
 
+/// The most bytes of planes staged and not landed: half of it on the device
+/// while the host writes the other. A plane past it is staged alone.
+const STAGED: u64 = 64 << 20;
+
 struct Landing<'a, B: GpuApi> {
     store: &'a mut Store<B>,
-    /// Where each landing's write is settled before the next: a queue that
-    /// stages a write until a submission carries it holds the whole model
-    /// staged otherwise, beside the planes it lands in (wgpu).
+    /// Where the landings' writes are settled, [`STAGED`] of them at most: a
+    /// queue that stages a write until a submission carries it holds the
+    /// whole model staged otherwise, beside the planes it lands in (wgpu).
     device: &'a B::Context,
+    /// The bytes written and not submitted.
+    staged: u64,
+    /// The submission that lands the ones before them, and their bytes.
+    landing: Option<(B::Pending, u64)>,
     places: &'a [Place],
     index: &'a BTreeMap<&'a str, usize>,
     landed: Vec<bool>,
@@ -1242,6 +1253,41 @@ fn published(plan: &LoadPlan, index: &BTreeMap<&str, usize>, planes: usize) -> R
     Ok(landed)
 }
 
+impl<B: GpuApi> Landing<'_, B> {
+    /// What was submitted lands, and its staging goes.
+    fn landed(&mut self) -> Result<()> {
+        match self.landing.take() {
+            Some((pending, _)) => crate::backend::Pending::wait(&pending),
+            None => Ok(()),
+        }
+    }
+
+    /// What is staged is submitted, once what was before it landed.
+    fn submit(&mut self) -> Result<()> {
+        self.landed()?;
+        let pending = crate::backend::Frame::commit_async(self.device.frame()?, None)?;
+        self.landing = Some((pending, std::mem::take(&mut self.staged)));
+        Ok(())
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        self.submit()?;
+        self.landed()
+    }
+
+    /// Lands what leaves no room to stage `bytes` more.
+    fn room(&mut self, bytes: u64) -> Result<()> {
+        let landing = self.landing.as_ref().map_or(0, |(_, bytes)| *bytes);
+        if landing + self.staged + bytes > STAGED {
+            self.landed()?;
+        }
+        if self.staged > 0 && self.staged + bytes > STAGED {
+            self.settle()?;
+        }
+        Ok(())
+    }
+}
+
 impl<B: GpuApi> TensorSink for Landing<'_, B> {
     fn publish(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<(), LoadError> {
         let at = *self.index.get(name).ok_or_else(|| {
@@ -1264,15 +1310,13 @@ impl<B: GpuApi> TensorSink for Landing<'_, B> {
                 "`{name}` lands, and the load keeps it on the host tier, read in place"
             )));
         }
-        self.store
-            .write(place.offset, bytes)
-            .map_err(|fault| LoadError::Internal(fault.to_string()))?;
-        // The write lands and its staging goes before the next plane
-        // stages: the load holds one plane staged at most.
-        self.device
-            .frame()
-            .and_then(crate::backend::Frame::commit)
-            .map_err(|fault| LoadError::Internal(fault.to_string()))?;
+        let refused = |fault: Fault| LoadError::Internal(fault.to_string());
+        self.room(place.bytes).map_err(refused)?;
+        self.store.write(place.offset, bytes).map_err(refused)?;
+        self.staged += place.bytes;
+        if self.staged >= STAGED / 2 {
+            self.submit().map_err(refused)?;
+        }
         self.landed[at] = true;
         Ok(())
     }
