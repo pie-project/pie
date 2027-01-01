@@ -993,6 +993,10 @@ impl<B: GpuApi> Run<'_, B> {
                     [self.grid_base(*tgrid, *x)?, self.grid_base(*grid, *y)?],
                 )
             }
+            // (an adapter corrects a clip's rows on Metal alone)
+            Conv::OfClip { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: "conv.of_clip" })
+            }
             Conv::Cells {
                 tgrid,
                 positions,

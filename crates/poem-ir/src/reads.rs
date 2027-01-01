@@ -359,6 +359,7 @@ impl Trace {
                 | Conv::Windows { .. }
                 | Conv::Unwindows { .. }
                 | Conv::CacheStore { .. }
+                | Conv::OfClip { .. }
                 | Conv::Patchify { .. }
                 | Conv::Unpatchify { .. }
                 | Conv::Cells { .. } => together(&touched),

@@ -71,6 +71,10 @@ pub struct Recorder {
     /// by the weight's name: a weight is read dequantized to one.
     computes: Rc<RefCell<std::collections::HashMap<String, Dtype>>>,
 
+    /// The grid each value's voxel rows were found to lie on
+    /// ([`Recorder::grid_under`]).
+    grids: Rc<RefCell<std::collections::HashMap<ValueId, Option<ValueId>>>>,
+
     /// How the values' token rows lie, the fire's order or packed.
     orders: Rc<RefCell<crate::order::Orders>>,
 
@@ -174,6 +178,7 @@ impl Recorder {
             firsts: Rc::default(),
             numbers: Rc::default(),
             computes: Rc::default(),
+            grids: Rc::default(),
             orders: Rc::default(),
             arms: Rc::default(),
             said: Rc::default(),
@@ -439,9 +444,13 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
-    /// The trace's implicit `RuntimeInput::AdapterRoutes`, refined to `anchor`'s
-    /// guard when `anchor` is guarded.
+    /// Each of `anchor`'s rows' adapter, on its guard: its lane's, a token
+    /// row's (`RuntimeInput::AdapterRoutes`) or a readout's as the fire states
+    /// them, a voxel row's read off its clip's (`RuntimeInput::ClipAdapters`).
     pub(crate) fn adapter_routes_for(&self, anchor: &Value) -> Value {
+        if anchor.rows().axis() == Some(poem_ir::RowAxis::Voxels) {
+            return self.clip_adapters_for(anchor);
+        }
         let routes = self.input(
             RuntimeInput::AdapterRoutes,
             Ty::Tensor {
@@ -474,6 +483,88 @@ impl Recorder {
             });
         }
         refined
+    }
+
+    fn clip_adapters_for(&self, anchor: &Value) -> Value {
+        let platform = self.inner.borrow().platform;
+        assert!(
+            platform == poem_ir::Platform::Metal,
+            "an adapter corrects a clip's rows on Metal alone, not on {platform:?}"
+        );
+        let grid = self.grid_under(anchor.id()).unwrap_or_else(|| {
+            panic!("an adapter corrects rows of a clip that lie on no one grid")
+        });
+        let cond = anchor.cond();
+        self.once(format!("clip_adapters.{}.{cond:?}", grid.0), || {
+            let of_clips = self.input(
+                RuntimeInput::ClipAdapters,
+                Ty::Tensor {
+                    shape: vec![Dim::Clips],
+                    dtype: Dtype::I32,
+                },
+            );
+            let ty = self.inner.borrow().values[grid.0 as usize].ty.clone();
+            let grid = Value {
+                rec: self.clone(),
+                id: grid,
+                over: None,
+                ty,
+            };
+            crate::ops::conv::of_clip(&of_clips.refined(cond.clone()), &grid.refined(cond), anchor)
+        })
+    }
+
+    /// The grid whose boxes the voxel rows of `id` lie on: the clips' own, or
+    /// the one the conv they come from lands them on. `None` where the arms
+    /// of a merge lie on two.
+    fn grid_under(&self, id: ValueId) -> Option<ValueId> {
+        if let Some(&seen) = self.grids.borrow().get(&id) {
+            return seen;
+        }
+        let voxels = |of: ValueId| match &self.inner.borrow().values[of.0 as usize].ty {
+            Ty::Tensor { shape, .. } => {
+                (shape.first().copied()).filter(|dim| dim.axis() == Some(poem_ir::RowAxis::Voxels))
+            }
+            Ty::Struct(_) => None,
+        };
+        let def = self.inner.borrow().values[id.0 as usize].def.clone();
+        let found = match def {
+            Def::Input(_) => Some(
+                self.input(
+                    RuntimeInput::Grid,
+                    Ty::Tensor {
+                        shape: vec![Dim::Clips, Dim::Const(4)],
+                        dtype: Dtype::I32,
+                    },
+                )
+                .id(),
+            ),
+            Def::Merge(arms) => {
+                let mut grids = arms.iter().map(|(arm, _)| self.grid_under(*arm));
+                let first = grids.next().flatten();
+                first.filter(|_| grids.all(|grid| grid == first))
+            }
+            Def::Op(at) => {
+                let (laid, mut read) = (None, Vec::new());
+                let laid = match &self.inner.borrow().nodes[at as usize].op {
+                    poem_ir::Operation::Conv(op) => op.laid_on(),
+                    op => {
+                        op.inputs(&mut read);
+                        laid
+                    }
+                };
+                laid.or_else(|| {
+                    // (any other op makes a row of a row)
+                    let rows = voxels(id);
+                    (read.into_iter())
+                        .filter(|&of| voxels(of) == rows)
+                        .find_map(|of| self.grid_under(of))
+                })
+            }
+            _ => None,
+        };
+        self.grids.borrow_mut().insert(id, found);
+        found
     }
 
     /// The voxel rows a grid `id` boxes, as a share of the fire's voxel
@@ -942,7 +1033,7 @@ fn unguarded_read(plan: &Trace) -> Option<String> {
             // (The masks are per-lane data, a lane stating none among them:
             // any rows read them.)
             let (builtin, what) = match &plan.values[id.0 as usize].def {
-                Def::Input(RuntimeInput::AdapterRoutes) => {
+                Def::Input(RuntimeInput::AdapterRoutes | RuntimeInput::ClipAdapters) => {
                     (poem_ir::Builtin::Adapted, "fact.adapter")
                 }
                 _ => continue,

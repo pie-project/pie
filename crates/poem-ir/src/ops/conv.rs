@@ -191,6 +191,7 @@ impl Conv {
             | Conv::Windows { grid, .. }
             | Conv::Unwindows { grid, .. }
             | Conv::CacheStore { grid, .. }
+            | Conv::OfClip { grid, .. }
             | Conv::Unpatchify { grid, .. } => Some(*grid),
             Conv::Grid { .. } | Conv::Patchify { .. } | Conv::Cells { .. } => None,
         }
@@ -654,6 +655,16 @@ pub enum Conv {
         #[output]
         y: ValueId,
     },
+    /// Each voxel row's clip's row of `x`, its clips those of `grid`; `-1` at a
+    /// row of no clip.
+    OfClip {
+        #[input(I32)]
+        x: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        #[output(I32)]
+        y: ValueId,
+    },
     /// Each token row's cell, `[rows, max(3, axis + 1) + 3]` f32: a clip
     /// row's patch `(t, h, w)` then its clip's size in patches; any other
     /// row `positions[row]` in column `axis`, zeros elsewhere.
@@ -805,6 +816,7 @@ impl Conv {
                 list(sink, Cells(rule.reads()), [*x]);
                 list(sink, Unrowed, [*tgrid, *grid]);
             }
+            Conv::OfClip { x, grid, .. } => list(sink, Unrowed, [*x, *grid]),
             Conv::Cells {
                 tgrid, positions, ..
             } => {

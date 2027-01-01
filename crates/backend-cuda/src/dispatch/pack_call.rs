@@ -242,6 +242,7 @@ pub(crate) fn conv_call(op: &Conv, _rows: &dyn Fn(ValueId) -> u32) -> Option<Bou
         | Conv::CacheStore { .. }
         | Conv::Patchify { .. }
         | Conv::Unpatchify { .. }
+        | Conv::OfClip { .. }
         | Conv::Cells { .. } => return None,
     };
     Some(call(symbol, ins, outs, attrs))
