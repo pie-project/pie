@@ -119,6 +119,7 @@ class EngineConfig:
     max_context: Optional[int] = None
     # The most patches of pictures one fire reads: a larger picture is scaled down.
     max_patches: Optional[int] = None
+    # The most sequences one fire carries; fewer load faster and hold less memory.
     max_lanes: Optional[int] = None
     measure: Optional[bool] = None
     profile: Optional[str | os.PathLike[str]] = None
