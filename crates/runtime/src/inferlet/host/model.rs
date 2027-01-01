@@ -236,6 +236,21 @@ impl pie::inferlet::model::Host for ProcessCtx {
     async fn rs_state_size(&mut self) -> Result<u64> {
         Ok(model::model().rs_caps().state_size)
     }
+
+    async fn takes_rows_back(&mut self) -> Result<bool> {
+        let model = model::model();
+        Ok(if model.rs_caps().has_state() {
+            crate::store::registry::all_for_model(0)
+                .iter()
+                .all(|stores| !stores.rs.lock().unwrap().folds_as_run())
+        } else {
+            !model
+                .classes()
+                .classes
+                .iter()
+                .any(|class| class.reads_state)
+        })
+    }
 }
 
 /// Whether a pass of `lane` lands its rows on a sequence, which binds where

@@ -310,3 +310,10 @@ def rs_state_size() -> int:
     none (attention only, windowed or not).
     """
     raise NotImplementedError
+def takes_rows_back() -> bool:
+    """
+    A pass's unfolded token rows leave no trace once written over.
+    False where a recurrent state takes in every row written or the engine
+    does not report that state. Says nothing of audio or image lanes.
+    """
+    raise NotImplementedError
