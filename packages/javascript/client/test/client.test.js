@@ -2,9 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import msgpack from 'msgpack-lite';
-import { blake3 } from '@noble/hashes/blake3.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
 
+import { blake3Hex } from '../src/blake3.js';
 import { PieClient, Process } from '../src/index.js';
 
 test('client package import and construction work', () => {
@@ -138,7 +137,7 @@ test('what a process sends before the client listens arrives, and its end is fin
     const { client } = await withProcesses([]);
     const data = new TextEncoder().encode('frame');
     await client.ws.onmessage(frame({
-        type: 'file', process_id: 'p', file_hash: bytesToHex(blake3(data)), chunk_index: 0, total_chunks: 1, chunk_data: data,
+        type: 'file', process_id: 'p', file_hash: blake3Hex(data), chunk_index: 0, total_chunks: 1, chunk_data: data,
     }));
     await client.ws.onmessage(frame({ type: 'process_event', process_id: 'p', event: 'error', value: 'it broke' }));
     client._openProcess('p');
@@ -150,4 +149,28 @@ test('what a process sends before the client listens arrives, and its end is fin
     assert.deepEqual([...file.value], [...data]);
     assert.deepEqual(await process.recv(), { event: 'error', value: 'it broke' });
     await assert.rejects(process.recv(), /has ended/);
+});
+
+test('bytes go out as msgpack bin, from a Buffer or a bare Uint8Array', async () => {
+    const client = new PieClient('ws://127.0.0.1:8080');
+    const sent = [];
+    client.ws = {
+        readyState: client.Socket.OPEN,
+        send: (data) => {
+            const msg = msgpack.decode(data);
+            sent.push(msg);
+            client.pendingRequests.get(msg.corr_id)?.resolve({ ok: true, result: 'p' });
+        },
+    };
+    const data = new Uint8Array(300 * 1024).map((_, i) => i % 251).subarray(1);
+    for (const bytes of [data, Buffer.from(data)]) {
+        sent.length = 0;
+        await client._transferFile('p', bytes);
+        await client.launchProcess('q', {}, true, { a: bytes });
+        const launch = sent.pop();
+        assert.ok(sent.every((msg) => Buffer.isBuffer(msg.chunk_data)));
+        assert.deepEqual(new Uint8Array(Buffer.concat(sent.map((msg) => msg.chunk_data))), data);
+        assert.ok(Buffer.isBuffer(launch.files.a));
+        assert.deepEqual(new Uint8Array(launch.files.a), data);
+    }
 });

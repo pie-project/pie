@@ -28,6 +28,8 @@ pub struct Settings {
     /// See [`crate::config::EngineConfig::max_context`]. Unstated: 4096, or
     /// the model's own where that is shorter.
     pub max_context: Option<u32>,
+    /// See [`crate::config::EngineConfig::max_lanes`].
+    pub max_lanes: Option<u32>,
     /// See [`crate::config::MemoryConfig::budget_device`]: on a phone, what
     /// the app leaves the model of the memory it may wire.
     pub budget_device: Option<ByteSize>,
@@ -82,6 +84,7 @@ impl Default for Settings {
         Settings {
             engine: true,
             max_context: None,
+            max_lanes: None,
             budget_device: None,
             yield_share: None,
             sandbox_memory_mb: 512,
@@ -157,6 +160,7 @@ impl Settings {
         let cache_dir = config.effective_cache_dir();
         config.engine.options = self.engine_options(kind, &cache_dir);
         config.engine.max_context = self.max_context;
+        config.engine.max_lanes = self.max_lanes;
         config.engine.context_at_most = Some(4096);
         config.engine.measure = self.measure;
         config.engine.memory.budget_device = self.budget_device;

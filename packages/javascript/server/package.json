@@ -39,8 +39,8 @@
     "win32"
   ],
   "dependencies": {
-    "@pie-project/client": "^0.7.0",
-    "@pie-project/server-web": "0.7.1"
+    "@pie-project/client": "^0.7.1",
+    "@pie-project/server-web": "0.7.2"
   },
   "license": "Apache-2.0",
   "repository": {

@@ -303,7 +303,10 @@ fn ask(
     meta: &str,
     inputs: Vec<Input>,
 ) -> Result<Vec<(u32, Pass)>> {
-    let component = Component::new(engine, asked.component)?;
+    let component = match super::program::precompiled(engine, asked.component) {
+        Some(component) => component,
+        None => Component::new(engine, asked.component)?,
+    };
     let linker = linked(engine, &component)?;
     let alone = Alone {
         wasi: WasiCtx::builder().build(),

@@ -115,9 +115,9 @@ export async function memoryBytes() {
   return await ready().call("memoryBytes");
 }
 
-export async function bootLazy(url, config, onProgress, packages = {}) {
+export async function bootLazy(url, config, onProgress, packages = {}, precompiled = {}) {
   const files = JSON.stringify(packages);
-  return await ready().call("bootLazy", [url, config, location.href, files], { onProgress });
+  return await ready().call("bootLazy", [url, config, location.href, files, precompiled], { onProgress });
 }
 
 export async function awaitCache() {
@@ -144,6 +144,14 @@ async function packageTexts(packages) {
     ]),
   );
   return Object.fromEntries(texts);
+}
+
+/** Each driver's compiled form; one that fails to fetch is left out, and its driver compiled. */
+async function compiledDrivers(precompiled) {
+  const files = await Promise.all(
+    Object.entries(precompiled).map(async ([file, source]) => [file, await bytesOf(source).catch(() => undefined)]),
+  );
+  return Object.fromEntries(files);
 }
 
 /**
@@ -186,17 +194,19 @@ export class Server {
    * (`model: { arch, args }`, `routes`). `packages` lays poem files over the ones this
    * package ships, as `[runtime] models_dir` does for `pie-server`: a path
    * under that directory (`qwen3.poem`) to its text or a URL, refused here if
-   * it does not load. Resolves once the weights are on the device, with every
+   * it does not load. `precompiled` gives drivers the boot mounts, by file
+   * (`tts.wasm`), compiled by `precompileComponent` on this same build: a tab
+   * takes seconds to compile a large one, twice a boot. Resolves once the weights are on the device, with every
    * registered language component installed.
    */
-  static async start({ model, config = {}, packages = {}, onProgress, worker = true, log, wasmUrl } = {}) {
+  static async start({ model, config = {}, packages = {}, precompiled = {}, onProgress, worker = true, log, wasmUrl } = {}) {
     if (typeof model !== "string") throw new Error("Server.start: `model` is the URL of the artifact to serve");
     if (!backend) await load({ worker, log, wasmUrl });
     const summary = await bootLazy(
       model,
       settingsOf(config),
       onProgress,
-      await packageTexts(packages),
+      ...(await Promise.all([packageTexts(packages), compiledDrivers(precompiled)])),
     );
     const server = new Server(summary);
     server.#detach = await attachLanguages(server);

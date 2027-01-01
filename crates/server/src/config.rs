@@ -991,6 +991,12 @@ pub struct EngineConfig {
     /// program states more; a higher one takes more of the device's memory.
     #[serde(default)]
     pub max_patches: Option<u32>,
+    /// The most lanes one fire carries, so the most sequences that step
+    /// together: more wait their turn. Omit for the engine's own, which suits
+    /// a server; one user's load at few lanes is ready sooner and keeps less,
+    /// for it prepares no wider fire.
+    #[serde(default)]
+    pub max_lanes: Option<u32>,
     /// Whether a load times the device measurements no stored or committed
     /// profile states under a matching key (its rates, each dense kernel's
     /// curve at the model's planes, the dense settle), and keeps them for
@@ -1245,6 +1251,10 @@ impl EngineConfig {
         ensure!(
             self.max_patches != Some(0),
             "engine.max_patches = 0 reads no picture; omit it for the engine's own ceiling"
+        );
+        ensure!(
+            self.max_lanes != Some(0),
+            "engine.max_lanes = 0 serves no sequence; omit it for the engine's own ceiling"
         );
         ensure!(
             self.pipeline_parallel_size >= 1,
