@@ -590,11 +590,10 @@ pub async fn speak(
         let pass = source.pass()?;
         pass.input(0, "sines", &sines)?;
         let made = Sines::new(meta.source, &f0, seed);
-        let laid = sines.clone();
         pass.prologue(move || {
-            laid.put(reshape(made.program(), [samples, 1, 1, harmonics]));
+            sines.put(reshape(made.program(), [samples, 1, 1, harmonics]));
         });
-        let (stft, spectrum) = (Framed::new(meta.istft, false), spectrum.clone());
+        let stft = Framed::new(meta.istft, false);
         pass.epilogue(move || {
             sines.take();
             let excitation = intrinsics::output_rows(0, "excitation", samples);
@@ -622,7 +621,7 @@ pub async fn speak(
     }
     pass.input(0, "source", &spectrum)?;
     let wave = Channel::new([samples], dtype::f32);
-    let (stft, out) = (Framed::new(meta.istft, true), wave.clone());
+    let stft = Framed::new(meta.istft, true);
     pass.epilogue(move || {
         spectrum.take();
         let plane = |name| {
@@ -630,7 +629,7 @@ pub async fn speak(
             cast(reshape(rows, [stepped, bins]), dtype::f32)
         };
         let (magnitude, phase) = (plane("magnitude"), plane("phase"));
-        out.put(stft.inverse(&magnitude, &phase, stepped));
+        wave.put(stft.inverse(&magnitude, &phase, stepped));
     });
     pass.submit(&pipe).context("the `vocoder` fire")?;
     Ok(Ok(wave.take_host().await?))
