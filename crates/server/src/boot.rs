@@ -220,6 +220,7 @@ fn load_engines(
                 residency,
                 max_context: e.context(),
                 max_patches: e.max_patches,
+                max_lanes: e.max_lanes,
                 measure: e.measure,
                 overrides: &model_overrides,
             };
@@ -248,6 +249,7 @@ fn load_engines(
                 residency,
                 max_context: e.context(),
                 max_patches: e.max_patches,
+                max_lanes: e.max_lanes,
                 measure: e.measure,
                 overrides: &model_overrides,
             };
@@ -714,6 +716,7 @@ fn create_engine_group(
         residency,
         cfg.engine.context(),
         cfg.engine.max_patches,
+        cfg.engine.max_lanes,
         cfg.engine.measure,
         &runtime::engine::load::Overrides {
             retraction: cfg.runtime.retraction,
