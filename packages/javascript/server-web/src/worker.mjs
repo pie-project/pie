@@ -31,6 +31,10 @@ globalThis.__pieHost = {
   fetchDriver(name, request) {
     fetchBeside(`${name}.wasm`, request);
   },
+  // The driver `name` already compiled, where the boot was given it.
+  compiledDriver(name) {
+    return compiledDrivers[`${name}.wasm`];
+  },
   // Whether the bundle ships the file `name` beside the driver `driver`: a
   // host may answer a file it has not with a page of its own.
   hasShared(driver, name) {
@@ -57,6 +61,7 @@ const lost = new Promise((resolve) => { tellLost = resolve; });
 let wasm = null;
 let tick = null;
 let cacheFill = null;
+let compiledDrivers = {};
 let profileKept = Promise.resolve();
 const CACHE_FILE_LIMIT = 1900 * 1048576;
 
@@ -204,8 +209,9 @@ export const host = {
     return { worker: typeof WorkerGlobalScope !== "undefined" };
   },
 
-  async bootLazy(url, config, base, packages, onProgress) {
+  async bootLazy(url, config, base, packages, precompiled, onProgress) {
     cacheFill = null;
+    compiledDrivers = precompiled;
     const href = new URL(url, base ?? location.href).href;
     const keeping = profilePath(config);
     const [{ size, etag }, profile, kept] = await Promise.all([describe(href), keeping, keeping.then(keptProfile)]);
