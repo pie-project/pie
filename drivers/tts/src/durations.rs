@@ -26,13 +26,14 @@
 //!   `source_frames` STFT frames of the excitation from the frame's first,
 //!   torch's frame 0 left out, channel-major) to the STFT bins
 //!   (`magnitude`, `phase`) of the audio's frames past the first, which
-//!   [`Stft::inverse`] turns to `frame_samples` samples a frame.
+//!   [`Framed::inverse`] turns to `frame_samples` samples a frame.
 //!
 //! The model reads phonemes (`input: "phonemes"`): its tokenizer maps each,
 //! between `bos` and `eos`. A request's text is written in them as the
 //! release's G2P does ([`crate::said`], by the language of its voice), or the
 //! request gives them itself.
 
+use crate::harmonic::{Framed, Sines, packed};
 use inferlet::eta::prelude::*;
 use inferlet::model;
 use inferlet::vocoder::{SineSource, Stft};
@@ -577,69 +578,62 @@ pub async fn speak(
     let energy = pros.pop().unwrap_or_default();
     let f0 = pros.pop().unwrap_or_default();
 
-    // The source: F0 held over each value's samples, its sines merged, its
-    // STFT the vocoder reads past torch's frame 0.
-    let per_f0 = meta.frame_samples / fr;
-    let samples = frames * meta.frame_samples;
-    let f0_samples: Vec<f32> = f0
-        .iter()
-        .flat_map(|&v| std::iter::repeat_n(v, per_f0))
-        .collect();
-    let sines = meta.source.sines(&f0_samples, seed);
-    let excitation = source
-        .clip(
-            samples as u32,
-            &[("sines", &sines)],
-            &[("excitation", samples as u32)],
-            &pipe,
-        )
-        .await?
-        .remove(0);
-    let spec = meta.istft.forward(&excitation);
-    let bins = spec.bins;
-    let sf = meta.source_frames;
-    if spec.frames != frames * sf + 1 {
-        return Err(format!(
-            "{samples} samples make {} STFT frames, not {} a frame and one",
-            spec.frames, sf
-        ));
+    // The source: F0 held over each value's samples, its sines merged, and its
+    // STFT, which the vocoder reads past torch's frame 0.
+    let (rows, samples) = (frames as u32, (frames * meta.frame_samples) as u32);
+    let (bins, each) = (meta.istft.bins() as u32, meta.source_frames as u32);
+    let stepped = rows * each;
+    let spectrum = Channel::new([rows, 1, 1, 2 * bins * each], dtype::f32).queued();
+    {
+        let harmonics = meta.source.harmonics as u32;
+        let sines = Channel::new([samples, 1, 1, harmonics], dtype::f32).queued();
+        let pass = source.pass()?;
+        pass.input(0, "sines", &sines)?;
+        let made = Sines::new(meta.source, &f0, seed);
+        let laid = sines.clone();
+        pass.prologue(move || {
+            laid.put(reshape(made.program(), [samples, 1, 1, harmonics]));
+        });
+        let (stft, spectrum) = (Framed::new(meta.istft, false), spectrum.clone());
+        pass.epilogue(move || {
+            sines.take();
+            let excitation = intrinsics::output_rows(0, "excitation", samples);
+            let excitation = cast(reshape(excitation, [samples]), dtype::f32);
+            let (magnitude, phase) = stft.forward(excitation, stepped);
+            let packed = packed(magnitude, phase, rows, bins, each);
+            spectrum.put(reshape(packed, [rows, 1, 1, 2 * bins * each]));
+        });
+        pass.submit(&pipe).context("the `source` fire")?;
     }
 
+    // The audio: the vocoder's bins turned back to samples.
     let asr = aligned(&t_en, width, &dur);
-    let mut source = Vec::with_capacity(frames * sf * 2 * bins);
-    for q in 0..frames {
-        for plane in [&spec.magnitude, &spec.phase] {
-            for b in 0..bins {
-                for j in 0..sf {
-                    source.push(plane[(1 + q * sf + j) * bins + b]);
-                }
-            }
-        }
+    let pass = vocoder.pass()?;
+    let style = s_dec.repeat(frames);
+    for (name, data) in [
+        ("aligned", &asr),
+        ("f0", &f0),
+        ("energy", &energy),
+        ("style", &style),
+    ] {
+        let width = (data.len() / frames) as u32;
+        let x = Channel::from_shaped([rows, 1, 1, width], data.as_slice());
+        pass.input(0, name, &x)?;
     }
-    let out_frames = (frames * sf) as u32;
-    let mut bins_out = vocoder
-        .clip(
-            frames as u32,
-            &[
-                ("aligned", &asr),
-                ("f0", &f0),
-                ("energy", &energy),
-                ("style", &s_dec.repeat(frames)),
-                ("source", &source),
-            ],
-            &[("magnitude", out_frames), ("phase", out_frames)],
-            &pipe,
-        )
-        .await?;
-    let phase = bins_out.pop().unwrap_or_default();
-    let magnitude = bins_out.pop().unwrap_or_default();
-    // torch's frame 0, which the vocoder does not write: silent
-    let mut mag = vec![0f32; bins];
-    mag.extend(magnitude);
-    let mut ph = vec![0f32; bins];
-    ph.extend(phase);
-    let wave = meta.istft.inverse(frames * sf + 1, &mag, &ph);
-    Ok(Ok(wave.into_iter().map(|x| x.clamp(-1.0, 1.0)).collect()))
+    pass.input(0, "source", &spectrum)?;
+    let wave = Channel::new([samples], dtype::f32);
+    let (stft, out) = (Framed::new(meta.istft, true), wave.clone());
+    pass.epilogue(move || {
+        spectrum.take();
+        let plane = |name| {
+            let rows = intrinsics::output_rows(0, name, stepped);
+            cast(reshape(rows, [stepped, bins]), dtype::f32)
+        };
+        let (magnitude, phase) = (plane("magnitude"), plane("phase"));
+        out.put(stft.inverse(&magnitude, &phase, stepped));
+    });
+    pass.submit(&pipe).context("the `vocoder` fire")?;
+    Ok(Ok(wave.take_host().await?))
 }
 
 #[cfg(test)]
