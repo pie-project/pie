@@ -119,13 +119,22 @@ pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
 }
 
 /// Builds a [`CompiledCatalog`] from the built-in tables for `target` alone
-/// (no disk I/O, zero Starlark runtime).
+/// (no disk I/O, zero Starlark runtime): compiled once a process, which a
+/// load asks for several times over.
 #[must_use]
 pub fn builtin_catalog(target: &str) -> CompiledCatalog {
-    CompiledCatalog::compile(
+    static COMPILED: std::sync::Mutex<std::collections::BTreeMap<String, CompiledCatalog>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut compiled = COMPILED.lock().expect("the catalogs' lock is poisoned");
+    if let Some(catalog) = compiled.get(target) {
+        return catalog.clone();
+    }
+    let catalog = CompiledCatalog::compile(
         builtin_patterns(target).to_vec(),
         builtin_specs(target).to_vec(),
-    )
+    );
+    compiled.insert(target.to_string(), catalog.clone());
+    catalog
 }
 
 /// Returns `true` when the `--no-kernels` Reference Floor mode is active via

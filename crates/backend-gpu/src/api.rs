@@ -1350,6 +1350,7 @@ where
         if *shell.dense_picks() != picks {
             shell.walk_binds().map_err(fault)?;
         }
+        shell.land_pipelines().map_err(fault)?;
         let trace_name = shell.trace().name.clone();
         let (weight_bytes, arena_bytes, pool_bytes, input_bytes) = shell.footprint();
         let weights_resident = !shell.weights_stream();

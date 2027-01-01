@@ -16,11 +16,14 @@ pub struct Mount {
     pub fetch: Box<dyn ztensor::memfs::Fetch>,
 }
 
+/// The page's device, waited for where it is opened.
+pub type Asked = Box<dyn FnOnce() -> Result<crate::engine::Device>>;
+
 pub async fn boot(
     settings: Settings,
     model_name: &str,
     mount: Mount,
-    device: Option<crate::engine::Device>,
+    device: Option<Asked>,
 ) -> Result<Summary> {
     let artifact = PathBuf::from(MODELS_DIR).join(model_name);
     let mut config = settings.config(&artifact)?;
@@ -37,7 +40,7 @@ pub async fn boot(
 
     let loaded = on_green_thread("load", move || {
         let engine = match device {
-            Some(device) => Engine::Opened(crate::engine::open(device)?),
+            Some(device) => Engine::Opened(Box::new(|| crate::engine::open(device()?))),
             None => Engine::None,
         };
         Embedded::load(&config, engine, Vec::new())
