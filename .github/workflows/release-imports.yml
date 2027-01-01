@@ -1,0 +1,26 @@
+name: Release imports
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-imports-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  imports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+      - run: cargo build -p ztensor-cli --locked
+      - run: python3 scripts/ci/release-imports.py target/debug/ztensor

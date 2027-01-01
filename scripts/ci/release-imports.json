@@ -1,0 +1,22 @@
+[
+  ["prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit", "aa432fd0e17612f6684e728d4d3c42b6656bcabb", "qwen36_bonsai.poem", [], []],
+  ["Marino4k/GigaChat4-37B-A4B-MLX-8bit-Tuned", "faddba4f98982f908edad97abf61e3f5fd2cf7ad", "gigachat4.poem", [], []],
+  ["mlx-community/Qwen3-0.6B-4bit", "73e3e38d981303bc594367cd910ea6eb48349da8", "qwen3.poem", [], []],
+  ["mlx-community/Qwen3-VL-4B-Instruct-4bit", "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b", "qwen3_vl.poem", ["size=4b"], []],
+  ["mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit", "e9675aa3ca5f900ccef55267914466d55ab325fa", "qwen3_moe.poem", ["size=30b_a3b_2507"], []],
+  ["mlx-community/Llama-3.2-3B-Instruct-4bit", "7f0dc925e0d0afb0322d96f9255cfddf2ba5636e", "llama3.poem", ["size=3b"], []],
+  ["mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit", "832f602eba5d22436c258c1462bdedc5afddb42b", "nemotron_h.poem", [], []],
+  ["LiquidAI/LFM2.5-24B-A2B-MLX-4bit", "667408d494bde191c2cb9dd4f4549827816b9275", "lfm2_moe.poem", ["size=24b_a2b"], ["u4g64"]],
+  ["LiquidAI/LFM3-1.7B-MLX-4bit", "91f34088d6946482cbcae11b85d4657093618c34", "lfm3.poem", [], []],
+  ["ornith-ai/Ornith-1.5-9B-MLX-4bit", "a48173b246ac705be75c05bedf1a0666db522d53", "qwen35.poem", ["size=ornith1p5_9b"], []],
+  ["barozp/Nanbeige4.3-3B-MLX-4bit", "f7affb30904f89c90c3ec23e0412761af680acde", "nanbeige4.poem", [], []],
+  ["mlx-community/Phi-4-mini-instruct-4bit", "ac1c269cb4222a4e136a3d09edad301056c1f36a", "phi4.poem", ["size=mini_3p8b"], []],
+  ["mlx-community/Qwen4-35B-A3B-4bit", "8f55c0174eea7d6ee46ccaefdc1b59b219800209", "qwen4.poem", [], []],
+  ["mlx-community/Inkling-2-Mini-4bit", "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62", "inkling2.poem", ["size=mini", "packed=true"], []],
+  ["mlx-community/Qwen3.5-35B-A3B-4bit", "1e20fd8d42056f870933bf98ca6211024744f7ec", "qwen35.poem", ["size=a3b"], []],
+  ["mlx-community/Qwen3.5-0.8B-MLX-4bit", "5d894f8cc4ef3e6c88537bf3746ed262f549da6a", "qwen35.poem", [], []],
+  ["mlx-community/Muse-Glimmer-30B-4bit", "3e7677d7a40d348a3daba263a2b1c0aa41910710", "muse_glimmer.poem", [], []],
+  ["mlx-community/Mistral-Small-3.1-24B-Instruct-2503-4bit", "46135ef3c556bfed61013d8789bd26af02e416c4", "mistral3.poem", [], []],
+  ["mlx-community/gemma-4-e2b-it-4bit", "238767527555cb75a05732a84dff5d6ba0dd6809", "gemma4.poem", ["size=e2b"], []],
+  ["openbmb/MiniCPM5-15B-A2.5B-MLX", "233b013dd0f63b6797f6df964957da157bc35287", "minicpm5.poem", [], ["u4g64"]]
+]
