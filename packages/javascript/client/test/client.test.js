@@ -2,9 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import msgpack from 'msgpack-lite';
-import { blake3 } from '@noble/hashes/blake3.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
 
+import { blake3Hex } from '../src/blake3.js';
 import { PieClient, Process } from '../src/index.js';
 
 test('client package import and construction work', () => {
@@ -138,7 +137,7 @@ test('what a process sends before the client listens arrives, and its end is fin
     const { client } = await withProcesses([]);
     const data = new TextEncoder().encode('frame');
     await client.ws.onmessage(frame({
-        type: 'file', process_id: 'p', file_hash: bytesToHex(blake3(data)), chunk_index: 0, total_chunks: 1, chunk_data: data,
+        type: 'file', process_id: 'p', file_hash: blake3Hex(data), chunk_index: 0, total_chunks: 1, chunk_data: data,
     }));
     await client.ws.onmessage(frame({ type: 'process_event', process_id: 'p', event: 'error', value: 'it broke' }));
     client._openProcess('p');

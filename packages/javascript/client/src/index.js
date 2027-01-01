@@ -3,12 +3,10 @@
  * A JavaScript client library for the Pie WebSocket server (Protocol v2).
  *
  * @requires msgpack-lite
- * @requires blake3
  */
 
 import msgpack from 'msgpack-lite';
-import { blake3 } from '@noble/hashes/blake3.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { blake3Hex } from './blake3.js';
 
 function closedBecause(event) {
     const why = 'WebSocket connection closed.';
@@ -59,7 +57,7 @@ function bin(bytes) {
 }
 
 function hashBytes(bytes) {
-    return bytesToHex(blake3(bytes));
+    return blake3Hex(bytes);
 }
 
 const PROGRAM_EXTENSION = { wasm: 'wasm', py: 'py', js: 'js', mjs: 'js' };
