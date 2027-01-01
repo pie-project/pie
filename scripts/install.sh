@@ -7,7 +7,7 @@
 #
 # Environment overrides:
 #   PIE_VERSION       Release tag (default: the latest release).
-#   PIE_FLAVOR        metal|wgpu (macOS arm64) | cuda13.0|vulkan|wgpu (Linux, WSL included). Auto-detected when unset.
+#   PIE_FLAVOR        metal (macOS arm64) | cuda13.0|vulkan|wgpu (Linux, WSL included). Auto-detected when unset.
 #   PIE_INSTALL_DIR   Install location for Pie binaries (default: ~/.local/bin).
 #   PIE_REPO          GitHub owner/name (default: pie-project/pie).
 #   PIE_DOWNLOAD_BASE Override the asset base URL (default: GitHub releases).
@@ -143,7 +143,6 @@ fi
 asset_for() {
   case "$os/$arch/$1" in
     darwin/aarch64/metal)             echo "pie-aarch64-macos-metal.tar.gz" ;;
-    darwin/aarch64/wgpu)              echo "pie-aarch64-macos-wgpu.tar.gz" ;;
     linux/x86_64/vulkan)              echo "pie-x86_64-linux-vulkan.tar.gz" ;;
     linux/aarch64/vulkan)             echo "pie-aarch64-linux-vulkan.tar.gz" ;;
     linux/x86_64/wgpu)                echo "pie-x86_64-linux-wgpu.tar.gz" ;;
@@ -154,7 +153,7 @@ asset_for() {
 }
 
 asset="$(asset_for "$PIE_FLAVOR")" || err \
-  "no prebuilt 'pie' binary for $os/$arch (flavor '${PIE_FLAVOR:-unset}'). Published builds: macOS arm64 -> metal, wgpu; Linux x86_64 -> cuda13.0 (NVIDIA GPU required, driver r580+), vulkan, wgpu; Linux aarch64 -> cuda13.0 (NVIDIA GPU required, driver r580+), vulkan. Set PIE_FLAVOR to pick one.${PIE_FLAVOR_REASON:+ [$PIE_FLAVOR_REASON]}"
+  "no prebuilt 'pie' binary for $os/$arch (flavor '${PIE_FLAVOR:-unset}'). Published builds: macOS arm64 -> metal; Linux x86_64 -> cuda13.0 (NVIDIA GPU required, driver r580+), vulkan, wgpu; Linux aarch64 -> cuda13.0 (NVIDIA GPU required, driver r580+), vulkan. Set PIE_FLAVOR to pick one.${PIE_FLAVOR_REASON:+ [$PIE_FLAVOR_REASON]}"
 
 heading "Installing Pie"
 detail "Version:  ${PIE_VERSION}"
