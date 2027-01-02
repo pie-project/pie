@@ -7,7 +7,7 @@ tokenizer. An importer names the files here for it, after the release's own:
 b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
 ```
 
-Only the vocabulary is here. What frames a prompt (its added tokens, its
+Only the vocabulary is here, or the `tokenizer.json` that holds it. What frames a prompt (its added tokens, its
 padding) is the model's statement of its tokenizer (`models/lib/text_tokenizers.poem`).
 
 | Folder | Vocabulary | From | License |

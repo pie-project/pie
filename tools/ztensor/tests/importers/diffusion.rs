@@ -732,6 +732,94 @@ fn sdxl_single_file_of_another_schedule_is_refused() {
     });
 }
 
+/// SD 1.5's pipeline.
+#[test]
+fn sd15() {
+    reads_spelled("sd15.poem", &[], |params| {
+        sd15_as(params, false, "text_model.")
+    });
+}
+
+/// Stability's one file of it, its text encoder with and without the level
+/// some of its writers leave out.
+#[test]
+fn sd15_single_file() {
+    for te in ["text_model.", ""] {
+        reads_spelled("sd15.poem", &[], |params| sd15_as(params, true, te));
+    }
+}
+
+/// The pipeline as transformers 5 writes its text encoder.
+#[test]
+fn sd15_with_a_text_encoder_of_transformers_5() {
+    reads_spelled("sd15.poem", &[], |params| sd15_as(params, false, ""));
+}
+
+/// An inpainting model's U-Net reads the masked picture and its mask beside
+/// the latents: it is refused by what it is.
+#[test]
+#[should_panic(expected = "reads 9 channels")]
+fn sd15_inpainting_single_file_is_refused() {
+    reads_spelled("sd15.poem", &[], |params| {
+        let mut held = sd15_as(params, true, "text_model.");
+        let first = "model.diffusion_model.input_blocks.0.0.weight";
+        let first = held.0.iter_mut().find(|(name, ..)| name == first);
+        first.expect("the file holds its first convolution").1[1] = 9;
+        held
+    });
+}
+
+/// SD 1.5's release as a diffusers pipeline or (`single_file`) as the one
+/// file Stability's code writes, its text encoder's layers under `te`.
+fn sd15_as(params: &Params, single_file: bool, te: &str) -> Tensors {
+    let mut stems = sd15_unet_stems(single_file);
+    if single_file {
+        let at = format!("cond_stage_model.transformer.{te}");
+        stems.extend(clip_stems("te", &at));
+        stems.extend(sdxl_vae_stems());
+    } else {
+        stems.extend(clip_stems("te", &format!("te.{te}")));
+        for (field, name) in VAE_KL {
+            stems.push((field.to_string(), name.to_string()));
+        }
+        for conv in ["vae.quant_conv", "vae.post_quant_conv"] {
+            stems.push((conv.to_string(), conv.to_string()));
+        }
+    }
+    let stems = borrowed(&stems);
+    let plain = by_names(&[], &stems);
+    release(params, |p, path, at| {
+        (plain(p, path, at).into_iter())
+            .map(|(name, at)| {
+                let mut at = sdxl_stored(&name, &at);
+                // (its transformers' projections are convolutions of one pixel)
+                if name.ends_with(".proj_in.weight") || name.ends_with(".proj_out.weight") {
+                    at.extend([1, 1]);
+                }
+                (name, at)
+            })
+            .collect()
+    })
+}
+
+/// The modules of a U-Net's transformer block, as the program and as every
+/// release names them.
+const TRANSFORMER_BLOCK: [(&str, &str); 13] = [
+    ("norm1", "norm1"),
+    ("attn1_q", "attn1.to_q"),
+    ("attn1_k", "attn1.to_k"),
+    ("attn1_v", "attn1.to_v"),
+    ("attn1_out", "attn1.to_out.0"),
+    ("norm2", "norm2"),
+    ("attn2_q", "attn2.to_q"),
+    ("attn2_k", "attn2.to_k"),
+    ("attn2_v", "attn2.to_v"),
+    ("attn2_out", "attn2.to_out.0"),
+    ("norm3", "norm3"),
+    ("ff_in", "ff.net.0.proj"),
+    ("ff_out", "ff.net.2"),
+];
+
 /// SDXL Base's release: a diffusers pipeline's components under their
 /// prefixes, or (`single_file`) the one file Stability's code writes.
 fn sdxl_spelled(params: &Params, single_file: bool) -> Tensors {
@@ -807,13 +895,36 @@ fn open_clip_in_proj(path: &str, at: &[u64]) -> Option<(String, Vec<u64>)> {
     ))
 }
 
-/// The module stems of SDXL Base's U-Net (three stages of two resnets
-/// down, of three up; attention in the two deeper stages), as diffusers
+/// SDXL Base's: three stages, attention in the two deeper ones.
+fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
+    let mut out = unet_stems(&[false, true, true], single_file);
+    for (linear, diffusers, stability) in [
+        ("linear_1", "unet.add_embedding.linear_1", "label_emb.0.0"),
+        ("linear_2", "unet.add_embedding.linear_2", "label_emb.0.2"),
+    ] {
+        let name = if single_file {
+            format!("model.diffusion_model.{stability}")
+        } else {
+            diffusers.to_string()
+        };
+        out.push((format!("unet.add_embed.{linear}"), name));
+    }
+    out
+}
+
+/// SD 1.5's: four stages, attention in all but the deepest.
+fn sd15_unet_stems(single_file: bool) -> Vec<(String, String)> {
+    unet_stems(&[true, true, true, false], single_file)
+}
+
+/// The module stems of a U-Net of a stage (two resnets down, three up) for
+/// each of `attends`, which says whether it has attention, as diffusers
 /// names its blocks under `unet.`, or as Stability's code counts them
 /// under `model.diffusion_model.`: `input_blocks` from its `conv_in`, a
 /// downsampler a block of its own, and `output_blocks`, an upsampler the
 /// last module of its stage's last block.
-fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
+fn unet_stems(attends: &[bool], single_file: bool) -> Vec<(String, String)> {
+    let stages = attends.len();
     let p = if single_file {
         "model.diffusion_model."
     } else {
@@ -836,21 +947,7 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
         for leaf in ["norm", "proj_in", "proj_out"] {
             out.push((format!("{field}.{leaf}"), format!("{p}{stem}.{leaf}")));
         }
-        for (leaf, name) in [
-            ("norm1", "norm1"),
-            ("attn1_q", "attn1.to_q"),
-            ("attn1_k", "attn1.to_k"),
-            ("attn1_v", "attn1.to_v"),
-            ("attn1_out", "attn1.to_out.0"),
-            ("norm2", "norm2"),
-            ("attn2_q", "attn2.to_q"),
-            ("attn2_k", "attn2.to_k"),
-            ("attn2_v", "attn2.to_v"),
-            ("attn2_out", "attn2.to_out.0"),
-            ("norm3", "norm3"),
-            ("ff_in", "ff.net.0.proj"),
-            ("ff_out", "ff.net.2"),
-        ] {
+        for (leaf, name) in TRANSFORMER_BLOCK {
             out.push((
                 format!("{field}.blocks.{{}}.{leaf}"),
                 format!("{p}{stem}.transformer_blocks.{{}}.{name}"),
@@ -871,14 +968,6 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
             pick("time_embedding.linear_2", "time_embed.2"),
         ),
         (
-            "unet.add_embed.linear_1".to_string(),
-            pick("add_embedding.linear_1", "label_emb.0.0"),
-        ),
-        (
-            "unet.add_embed.linear_2".to_string(),
-            pick("add_embedding.linear_2", "label_emb.0.2"),
-        ),
-        (
             "unet.conv_in".to_string(),
             pick("conv_in", "input_blocks.0.0"),
         ),
@@ -889,7 +978,7 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
         ("unet.conv_out".to_string(), pick("conv_out", "out.2")),
     ];
     let mut block = 1;
-    for stage in 0..3 {
+    for (stage, &attends) in attends.iter().enumerate() {
         for r in 0..2 {
             let (res, attn) = if single_file {
                 (
@@ -903,12 +992,12 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
                 )
             };
             resnet(&mut out, format!("unet.down_res.{stage}.{r}"), res);
-            if stage > 0 {
+            if attends {
                 attention(&mut out, format!("unet.down_attn.{stage}.{r}"), attn);
             }
             block += 1;
         }
-        if stage < 2 {
+        if stage + 1 < stages {
             let conv = if single_file {
                 format!("input_blocks.{block}.0.op")
             } else {
@@ -931,7 +1020,7 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
         "mid_block.attentions.0"
     };
     attention(&mut out, "unet.mid_attn".to_string(), mid.to_string());
-    for stage in 0..3 {
+    for (stage, &attends) in attends.iter().rev().enumerate() {
         for r in 0..3 {
             let block = 3 * stage + r;
             let (res, attn) = if single_file {
@@ -946,13 +1035,17 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
                 )
             };
             resnet(&mut out, format!("unet.up_res.{stage}.{r}"), res);
-            if stage < 2 {
+            if attends {
                 attention(&mut out, format!("unet.up_attn.{stage}.{r}"), attn);
             }
         }
-        if stage < 2 {
+        if stage + 1 < stages {
             let conv = if single_file {
-                format!("output_blocks.{}.2.conv", 3 * stage + 2)
+                format!(
+                    "output_blocks.{}.{}.conv",
+                    3 * stage + 2,
+                    1 + u8::from(attends)
+                )
             } else {
                 format!("up_blocks.{stage}.upsamplers.0.conv")
             };
@@ -962,7 +1055,7 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
     out
 }
 
-/// The module stems of SDXL's VAE under `first_stage_model.`, as the code
+/// The module stems of SDXL's and SD 1.5's VAE under `first_stage_model.`, as the code
 /// it was trained by names them: its decoder's stages counted from the
 /// widest picture back, a mid block's attention `attn_1`.
 fn sdxl_vae_stems() -> Vec<(String, String)> {

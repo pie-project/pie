@@ -105,12 +105,8 @@ def checkpoints_of(c):
 
     def read_pipeline(reads, m):
         read_unet(reads, m.unet, diffusers_names(unet_prefix()))
-        if has("te1.text_model.embeddings.token_embedding.weight"):
-            read_clip(reads, m.te1, "te1.")
-        elif has("te.text_model.embeddings.token_embedding.weight"):
-            read_clip(reads, m.te1, "te.")
-        if has("te2.text_model.embeddings.token_embedding.weight"):
-            read_clip(reads, m.te2, "te2.")
+        read_clip(reads, m.te1, "te1." if has("te1.text_model.embeddings.token_embedding.weight") else "te.")
+        read_clip(reads, m.te2, "te2.")
         if has_prefix("vae."):
             read_vae(reads, m.vae, "vae.")
 
@@ -120,10 +116,8 @@ def checkpoints_of(c):
             if has(mark):
                 fail("this checkpoint states `{}`: it {}, and this program samples as SDXL Base does, predicting noise on its DDPM schedule; its pictures would be wrong".format(mark, what))
         read_unet(reads, m.unet, stability_names(at.unet, m.unet))
-        if has_prefix(at.te1):
-            read_clip(reads, m.te1, at.te1)
-        if has_prefix(at.te2):
-            read_open_clip(reads, m.te2, at.te2)
+        read_clip(reads, m.te1, at.te1)
+        read_open_clip(reads, m.te2, at.te2)
         if has_prefix(at.vae):
             read_vae(reads, m.vae, at.vae)
 

@@ -3,10 +3,12 @@
 # which its single-file checkpoints are written (`input_blocks.1.0`). One
 # reader reads both: `read_unet` reads each weight by the name a spelling
 # (`diffusers_names`, `stability_names`) gives it, so a layout is its names and no reader
-# of its own. The spellings count any U-Net's stages. The reader reads SDXL's:
-# one that embeds a size and pooled text (`add_embed`) and whose attention
-# projects by linears; SD 1.5's, with no such embedding and 1x1 convolutions
-# there, is still read by `importers/sd15.poem`.
+# of its own. The spellings count any U-Net's stages: SD 1.5's four and SDXL's
+# three. Of the two, only SDXL's embeds a size and pooled text (`add_embed`),
+# and an attention block's projections in and out are linears in SDXL's and
+# convolutions of one pixel in SD 1.5's, the same numbers.
+
+load("./codec.poem", "read_conv")
 
 def diffusers_names(p):
     """diffusers' names, under the prefix `p`."""
@@ -86,24 +88,28 @@ def _biased(reads, proj, stem):
     reads.read(proj.w, stem + ".weight")
     reads.read(proj.bias, stem + ".bias")
 
-def _conv(reads, cv, stem):
+# (a linear, or a convolution of one pixel, as its release stores it)
+def _pointwise(reads, proj, stem):
     name = stem + ".weight"
-    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-    reads.read(cv.bias, stem + ".bias")
+    if len(shape(name, assumed = proj.w.shape)) == 2:
+        reads.read(proj.w, name)
+    else:
+        reads.read_expr(proj.w, src(name).transmute(proj.w.shape, stored(name)), names = name)
+    reads.read(proj.bias, stem + ".bias")
 
 def _resnet(reads, r, stem, leaf):
     _biased(reads, r.norm1, stem + "." + leaf.norm1)
-    _conv(reads, r.conv1, stem + "." + leaf.conv1)
+    read_conv(reads, r.conv1, stem + "." + leaf.conv1)
     _biased(reads, r.time_proj, stem + "." + leaf.time_proj)
     _biased(reads, r.norm2, stem + "." + leaf.norm2)
-    _conv(reads, r.conv2, stem + "." + leaf.conv2)
+    read_conv(reads, r.conv2, stem + "." + leaf.conv2)
     if r.shortcut != None:
-        _conv(reads, r.shortcut, stem + "." + leaf.shortcut)
+        read_conv(reads, r.shortcut, stem + "." + leaf.shortcut)
 
 def _transformer(reads, st, stem):
     # Both codebases name what is inside an attention block alike.
     _biased(reads, st.norm, stem + ".norm")
-    _biased(reads, st.proj_in, stem + ".proj_in")
+    _pointwise(reads, st.proj_in, stem + ".proj_in")
     for i, b in enumerate(st.blocks):
         bp = "{}.transformer_blocks.{}.".format(stem, i)
         _biased(reads, b.norm1, bp + "norm1")
@@ -119,15 +125,16 @@ def _transformer(reads, st, stem):
         _biased(reads, b.norm3, bp + "norm3")
         _biased(reads, b.ff_in, bp + "ff.net.0.proj")
         _biased(reads, b.ff_out, bp + "ff.net.2")
-    _biased(reads, st.proj_out, stem + ".proj_out")
+    _pointwise(reads, st.proj_out, stem + ".proj_out")
 
 def read_unet(reads, u, names):
     """The U-Net `u`'s weights, each by the name `names` spells it."""
     _biased(reads, u.time_embed.linear_1, names.time(1))
     _biased(reads, u.time_embed.linear_2, names.time(2))
-    _biased(reads, u.add_embed.linear_1, names.add(1))
-    _biased(reads, u.add_embed.linear_2, names.add(2))
-    _conv(reads, u.conv_in, names.conv_in)
+    if hasattr(u, "add_embed"):
+        _biased(reads, u.add_embed.linear_1, names.add(1))
+        _biased(reads, u.add_embed.linear_2, names.add(2))
+    read_conv(reads, u.conv_in, names.conv_in)
 
     for i, (stage_r, stage_a, conv) in enumerate(zip(u.down_res, u.down_attn, u.down_conv)):
         for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
@@ -135,7 +142,7 @@ def read_unet(reads, u, names):
             if attn != None:
                 _transformer(reads, attn, names.down_attn(i, r))
         if conv != None:
-            _conv(reads, conv, names.down_conv(i))
+            read_conv(reads, conv, names.down_conv(i))
 
     _resnet(reads, u.mid_res0, names.mid_res(0), names.resnet)
     _transformer(reads, u.mid_attn, names.mid_attn)
@@ -147,7 +154,7 @@ def read_unet(reads, u, names):
             if attn != None:
                 _transformer(reads, attn, names.up_attn(i, r))
         if conv != None:
-            _conv(reads, conv, names.up_conv(i))
+            read_conv(reads, conv, names.up_conv(i))
 
     _biased(reads, u.conv_norm_out, names.norm_out)
-    _conv(reads, u.conv_out, names.conv_out)
+    read_conv(reads, u.conv_out, names.conv_out)
