@@ -204,6 +204,13 @@ fn dump_device_boot(cache_dir: &Path, boot: &DeviceBoot, group_id: usize, rank: 
     }
 }
 
+/// `[engine] max_lanes` on what a load asks of its engine: the fewer.
+fn hold_lanes(budgets: &mut engine::Budgets, most: Option<u32>) {
+    if let Some(most) = most {
+        budgets.max_lanes = budgets.max_lanes.min(most);
+    }
+}
+
 /// The request a boot loads the model at `snapshot_dir` with.
 fn load_request(
     snapshot_dir: &Path,
@@ -628,6 +635,7 @@ pub(crate) fn create_engine_backend(
     residency: engine::Residency,
     max_context: Option<u32>,
     max_patches: Option<u32>,
+    max_lanes: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
     opened: Option<DriverBox>,
@@ -652,6 +660,7 @@ pub(crate) fn create_engine_backend(
                 residency,
                 max_context,
                 max_patches,
+                max_lanes,
                 measure,
                 overrides,
             },
@@ -671,6 +680,7 @@ pub(crate) fn create_engine_backend(
         opened,
     )?;
     budgets.max_patches = max_patches;
+    hold_lanes(&mut budgets, max_lanes);
     #[cfg_attr(
         not(feature = "backend-cuda"),
         allow(
@@ -881,6 +891,7 @@ pub(crate) struct ShardGroupContext<'a> {
     pub residency: engine::Residency,
     pub max_context: Option<u32>,
     pub max_patches: Option<u32>,
+    pub max_lanes: Option<u32>,
     pub measure: bool,
     pub overrides: &'a runtime::engine::load::Overrides,
 }
@@ -1405,6 +1416,7 @@ fn open_gpu_endpoints(
     }
     for budgets in &mut budgets {
         budgets.max_patches = ctx.max_patches;
+        hold_lanes(budgets, ctx.max_lanes);
     }
     Ok(OpenedEndpoints {
         shards,
@@ -1686,6 +1698,7 @@ pub(crate) fn create_cpu_shard_group(
     // The group fits its fire limits once, so every shard compiles at them.
     backend_cpu::fit_budgets(&base_request.trace, &mut base_request.budgets, host)
         .map_err(|why| anyhow!(why))?;
+    hold_lanes(&mut base_request.budgets, ctx.max_lanes);
     let deployment = base_request.trace.name.clone();
     let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
     let (whole_classes, whole_inputs) =

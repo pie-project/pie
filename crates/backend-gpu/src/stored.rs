@@ -157,7 +157,9 @@ pub fn method(what: &str) -> Option<u32> {
         "attn_tflops_by_keys" | profile::rates::ATTN_BY_ROWS_KEYS => rates::ATTN_METHOD,
         "elementwise_gbps" => rates::ELEMENTWISE_METHOD,
         "scan_gelems" => rates::SCAN_METHOD,
-        profile::rates::RESIDENT_WORKGROUPS => rates::RESIDENT_METHOD,
+        profile::rates::RESIDENT_WORKGROUPS | profile::rates::RESIDENT_TFLOPS => {
+            rates::RESIDENT_METHOD
+        }
         profile::rates::SUBMIT_WORST_RATIO => rates::SUBMIT_METHOD,
         profile::rates::KERNEL_CURVES => rates::CURVE_METHOD,
         profile::rates::DENSE_SETTLED => crate::serve::SETTLE_METHOD,

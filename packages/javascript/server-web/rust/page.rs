@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::pin::Pin;
 
 use wasm_bindgen::prelude::*;
 
@@ -114,6 +115,8 @@ mod lazy {
         fn fetch_range(offset: f64, len: f64, request: u32);
         #[wasm_bindgen(js_namespace = __pieHost, js_name = fetchDriver)]
         fn fetch_driver(name: &str, request: u32);
+        #[wasm_bindgen(js_namespace = __pieHost, js_name = compiledDriver)]
+        fn compiled_driver(name: &str) -> Option<js_sys::Uint8Array>;
         #[wasm_bindgen(js_namespace = __pieHost, js_name = fetchShared)]
         fn fetch_shared(driver: &str, name: &str, request: u32);
         #[wasm_bindgen(js_namespace = __pieHost, js_name = hasShared)]
@@ -151,7 +154,8 @@ mod lazy {
         Ok(())
     }
 
-    /// The driver the bundle ships as `<name>.wasm`, fetched by the page.
+    /// The driver the bundle ships as `<name>.wasm`, fetched by the page, and
+    /// its compiled form with it where the page was given one.
     pub fn driver(name: &str) -> Result<Vec<u8>, String> {
         if !web_std::thread::in_green_thread() {
             return Err(
@@ -160,7 +164,11 @@ mod lazy {
                     .into(),
             );
         }
-        Ok(asked(|request| fetch_driver(name, request))?.to_vec())
+        let component = asked(|request| fetch_driver(name, request))?.to_vec();
+        if let Some(compiled) = compiled_driver(name) {
+            runtime::inferlet::program::add_precompiled(&component, compiled.to_vec());
+        }
+        Ok(component)
     }
 
     /// The file `name` the bundle ships beside the driver `driver`, fetched by
@@ -298,11 +306,15 @@ pub fn pie_boot_lazy(
         #[cfg(not(target_arch = "wasm32"))]
         let _ = profile_text;
         let (config, doc) = crate::engine::parse_config(&config_toml, &profile_path)?;
-        let device = if config.engine {
-            Some(crate::engine::request(doc).await?)
-        } else {
-            None
-        };
+        // Asked for now, and waited for once the model's program is read.
+        let device = config.engine.then(|| {
+            let mut asked = web_std::spawn(crate::engine::request(doc));
+            let device = move || {
+                let asked = web_std::block_on_poll(|cx| Pin::new(&mut asked).poll(cx));
+                asked.map_err(anyhow::Error::from).flatten()
+            };
+            Box::new(device) as boot::Asked
+        });
         let mount = Mount {
             len: len as u64,
             fetch: Box::new(lazy::fetch),
@@ -341,8 +353,8 @@ pub fn pie_install_language(
 }
 
 /// A component compiled for the engine a tab runs inferlets on, for
-/// `pie_install_language`'s `precompiled`. Compiling the Python language
-/// component takes seconds in a tab; a site can do it once at build time
+/// `pie_install_language`'s `precompiled` and for the drivers a boot is
+/// given. Compiling takes seconds in a tab; a site can do it once at build time
 /// (this needs no boot and no GPU, so it runs in Node too) and serve the
 /// result next to the source.
 #[wasm_bindgen]

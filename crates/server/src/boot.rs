@@ -45,7 +45,7 @@ fn advise_cerebras_frames(runtime: &config::RuntimeConfig) {
 /// there, and every load returns them here, landed or failed.
 pub(crate) fn load_model_engines(
     user_cfg: &config::Config,
-    opened: Option<crate::backend::DriverBox>,
+    opened: Option<Opener>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<LoadedModelEngines> {
     #[cfg(feature = "net")]
@@ -66,7 +66,7 @@ pub(crate) fn load_model_engines(
 
 fn load_engines(
     user_cfg: &config::Config,
-    mut opened: Option<crate::backend::DriverBox>,
+    mut opened: Option<Opener>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<LoadedModelEngines> {
     let m = &user_cfg.model;
@@ -220,6 +220,7 @@ fn load_engines(
                 residency,
                 max_context: e.context(),
                 max_patches: e.max_patches,
+                max_lanes: e.max_lanes,
                 measure: e.measure,
                 overrides: &model_overrides,
             };
@@ -248,6 +249,7 @@ fn load_engines(
                 residency,
                 max_context: e.context(),
                 max_patches: e.max_patches,
+                max_lanes: e.max_lanes,
                 measure: e.measure,
                 overrides: &model_overrides,
             };
@@ -275,7 +277,7 @@ fn load_engines(
                 shard_snapshot_dir.as_deref(),
                 tp_degree,
                 frames_in_flight,
-                opened.take(),
+                opened.take().map(|open| open()).transpose()?,
             )
             .map_err(|why| naming_patches(why, e.max_patches))?,
         );
@@ -300,12 +302,16 @@ fn load_engines(
     })
 }
 
+/// The engine a host opens itself.
+pub type Opener = Box<dyn FnOnce() -> Result<crate::backend::DriverBox>>;
+
 /// What a boot runs the model on.
 pub enum Engine {
     /// The one `[engine]` names, opened here.
     Configured,
-    /// One the host opened itself, such as the browser's WebGPU device.
-    Opened(crate::backend::DriverBox),
+    /// One the host opens itself, such as the browser's WebGPU device: asked
+    /// for once the model's program is read.
+    Opened(Opener),
     /// None: the runtime serves programs that never run a forward pass.
     None,
 }
@@ -710,6 +716,7 @@ fn create_engine_group(
         residency,
         cfg.engine.context(),
         cfg.engine.max_patches,
+        cfg.engine.max_lanes,
         cfg.engine.measure,
         &runtime::engine::load::Overrides {
             retraction: cfg.runtime.retraction,

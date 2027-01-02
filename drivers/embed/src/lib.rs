@@ -773,11 +773,11 @@ mod tests {
         assert_eq!(most_tokens(true, 0, 2048), 0);
     }
 
-    /// Every program `drivers/README.md` routes here states no format or
+    /// Every program `drivers/ROUTES.md` routes here states no format or
     /// one this driver holds.
     #[test]
     fn every_served_program_states_a_format_this_driver_holds() {
-        let readme = include_str!("../../README.md");
+        let readme = include_str!("../../ROUTES.md");
         let served = readme.lines().filter_map(|line| {
             let program = line.strip_prefix("| `")?.split('`').next()?;
             line.contains("driver = \"embed.wasm\"").then_some(program)

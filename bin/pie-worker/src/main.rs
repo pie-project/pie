@@ -499,6 +499,9 @@ async fn serve_join(
             if cfg.engine.max_patches.is_none() {
                 cfg.engine.max_patches = welcome.max_patches;
             }
+            if cfg.engine.max_lanes.is_none() {
+                cfg.engine.max_lanes = welcome.max_lanes;
+            }
             cfg.cluster.ep_group = Some(welcome.ep_group);
             if args.controller.is_none() {
                 cfg.cluster.controller = welcome.controller_addr;

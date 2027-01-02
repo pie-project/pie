@@ -84,9 +84,9 @@ fn resident_for_skip(
     max_submit: Option<std::time::Duration>,
 ) -> Result<(f64, u128)> {
     let tier = <Api as backend_gpu::serve::Serve>::tier(device);
-    let (resident, _, ms) =
+    let (rates, ms) =
         backend_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)?;
-    Ok((resident, ms))
+    Ok((rates.resident_workgroups.unwrap_or(1.0), ms))
 }
 
 /// The rates of `device` that `stated` lacks (every one where it states

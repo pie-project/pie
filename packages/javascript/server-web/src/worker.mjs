@@ -31,6 +31,10 @@ globalThis.__pieHost = {
   fetchDriver(name, request) {
     fetchBeside(`${name}.wasm`, request);
   },
+  // The driver `name` already compiled, where the boot was given it.
+  compiledDriver(name) {
+    return compiledDrivers[`${name}.wasm`];
+  },
   // Whether the bundle ships the file `name` beside the driver `driver`: a
   // host may answer a file it has not with a page of its own.
   hasShared(driver, name) {
@@ -57,6 +61,7 @@ const lost = new Promise((resolve) => { tellLost = resolve; });
 let wasm = null;
 let tick = null;
 let cacheFill = null;
+let compiledDrivers = {};
 let profileKept = Promise.resolve();
 const CACHE_FILE_LIMIT = 1900 * 1048576;
 
@@ -195,6 +200,8 @@ async function cacheDir() {
 export const host = {
   async load(wasmUrl, logFilter) {
     if (wasm) throw new Error("pie: the wasm is already loaded");
+    // The browser starts its GPU process for the first adapter asked for: meanwhile the wasm compiles.
+    navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }).catch(() => {});
     wasm = await init({ module_or_path: wasmUrl });
     platform.attach(wasm, () => scheduleTick(0));
     tick = WebAssembly.promising(wasm.pie_tick);
@@ -202,35 +209,45 @@ export const host = {
     return { worker: typeof WorkerGlobalScope !== "undefined" };
   },
 
-  async bootLazy(url, config, base, packages, onProgress) {
+  async bootLazy(url, config, base, packages, precompiled, onProgress) {
     cacheFill = null;
+    compiledDrivers = precompiled;
     const href = new URL(url, base ?? location.href).href;
-    const { size, etag } = await describe(href);
+    const keeping = profilePath(config);
+    const [{ size, etag }, profile, kept] = await Promise.all([describe(href), keeping, keeping.then(keptProfile)]);
     if (!size) throw new Error(`${url}: the server sent no content-length; a lazy boot needs the size up front`);
     let file = null;
+    // The same file as a worker reads it, in place and without a turn of the
+    // page's loop: where the browser opens one for several readers.
+    let open = null;
     const dir = await cacheDir();
     if (dir) {
       try {
-        const cached = await (await dir.getFileHandle(cacheKey(url, size, etag))).getFile();
+        const handle = await dir.getFileHandle(cacheKey(url, size, etag));
+        const cached = await handle.getFile();
         if (cached.size === size) file = cached;
+        if (file) open = await handle.createSyncAccessHandle?.({ mode: "read-only" }).catch(() => null);
       } catch {
       }
     }
     const from = file ? "cache" : "network";
     let served = 0;
     let requests = 0;
-    const range = async (offset, len) => {
+    const read = async (offset, len) => {
       requests += 1;
-      let bytes;
-      if (file) {
-        bytes = new Uint8Array(await file.slice(offset, offset + len).arrayBuffer());
-      } else {
-        const res = await fetch(href, { headers: { range: `bytes=${offset}-${offset + len - 1}` } });
-        if (res.status !== 206) {
-          throw new Error(`${url}: the server answered ${res.status} to a range request; a lazy boot needs ranges (206)`);
-        }
-        bytes = new Uint8Array(await res.arrayBuffer());
+      if (open) {
+        const bytes = new Uint8Array(len);
+        return bytes.subarray(0, open.read(bytes, { at: offset }));
       }
+      if (file) return new Uint8Array(await file.slice(offset, offset + len).arrayBuffer());
+      const res = await fetch(href, { headers: { range: `bytes=${offset}-${offset + len - 1}` } });
+      if (res.status !== 206) {
+        throw new Error(`${url}: the server answered ${res.status} to a range request; a lazy boot needs ranges (206)`);
+      }
+      return new Uint8Array(await res.arrayBuffer());
+    };
+    const range = async (offset, len) => {
+      const bytes = await read(offset, len);
       if (bytes.length !== len) throw new Error(`${url}: range ${offset}+${len} came back as ${bytes.length} bytes`);
       served += len;
       onProgress?.(served, size, from);
@@ -243,14 +260,13 @@ export const host = {
         (e) => bindings.pie_range_failed(request, String(e?.message ?? e)),
       );
     };
-    const profile = await profilePath(config);
-    const kept = await keptProfile(profile);
     const t0 = performance.now();
     let summary;
     try {
       summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, JSON.stringify(models), packages, JSON.stringify(drivers), profile, kept)));
     } finally {
       globalThis.__pieHost.fetchRange = refuse;
+      open?.close();
       console.log(`pie: lazy boot served ${requests} range request(s), ${(served / 1048576).toFixed(0)} MiB from ${from}, in ${(performance.now() - t0).toFixed(0)} ms`);
     }
     if (!file && dir && size <= CACHE_FILE_LIMIT) {

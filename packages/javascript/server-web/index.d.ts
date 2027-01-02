@@ -30,6 +30,8 @@ export function bootLazy(
   onProgress?: (served: number, total: number, from: "network" | "cache") => void,
   /** Paths under a models directory to their text. */
   packages?: Record<string, string>,
+  /** Drivers already compiled, by file. */
+  precompiled?: Record<string, Uint8Array>,
 ): Promise<BootSummary>;
 
 export function awaitCache(): Promise<void>;
@@ -72,6 +74,13 @@ export interface StartOptions extends LoadOptions {
    * from. The boot is refused if one does not load.
    */
   packages?: Record<string, string | URL>;
+  /**
+   * Drivers the boot mounts, by file (`tts.wasm`), compiled by
+   * `precompileComponent` (the `precompile` entry point) on this same build.
+   * It spares the boot compiling them, seconds each for a large one; one that
+   * does not fetch or load is compiled as before.
+   */
+  precompiled?: Record<string, Uint8Array | ArrayBuffer | URL | string>;
   onProgress?: (served: number, total: number, from: "network" | "cache") => void;
 }
 

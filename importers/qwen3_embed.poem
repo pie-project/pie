@@ -44,5 +44,10 @@ def checkpoints(b, s, c):
         ),
     ]
 
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it: its
+    token table, over a quarter of the 0.6B, is coded as its layers are."""
+    return {"embed": target, "head": target}
+
 # The file that answers for it.
 serves = "embed.wasm"

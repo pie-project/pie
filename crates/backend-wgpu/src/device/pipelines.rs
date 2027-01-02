@@ -5,11 +5,12 @@ use std::sync::Arc;
 use backend_gpu::error::{Fault, Result};
 
 use super::ctx::{Context, Core};
+use super::making::{Ask, Making};
 
 pub struct Pipeline {
     pub name: &'static str,
 
-    pub(crate) pipeline: wgpu::ComputePipeline,
+    pipeline: Making,
     pub(crate) layout: wgpu::BindGroupLayout,
 
     pub bindings: u32,
@@ -48,6 +49,22 @@ pub struct Pipeline {
     file: &'static str,
 }
 
+impl Pipeline {
+    /// The pipeline a dispatch sets, its twin's where it binds `rebased`:
+    /// waited for where the tab still makes it, and refused by name.
+    pub(crate) fn made<'a>(
+        &'a self,
+        rebased: Option<&'a Rebased>,
+    ) -> Result<&'a wgpu::ComputePipeline> {
+        let making = rebased.map_or(&self.pipeline, |rebased| &rebased.pipeline);
+        making.made().map_err(|why| Fault::Shader {
+            file: self.file,
+            entrypoint: self.name,
+            why,
+        })
+    }
+}
+
 /// A kernel's twin reading each storage binding `b` from element
 /// `pie_rebase[b]` of the view bound: a window of a value (a class region's
 /// rows of it, from the region's row offset) binds the value from its first
@@ -56,7 +73,7 @@ pub struct Pipeline {
 /// starts at, never a copy of its rows (a WebGPU view starts only at the
 /// device's storage offset alignment).
 pub struct Rebased {
-    pub(crate) pipeline: wgpu::ComputePipeline,
+    pipeline: Making,
     pub(crate) layout: wgpu::BindGroupLayout,
     /// The binding of the offsets' uniform block, past the kernel's own.
     pub binding: u32,
@@ -64,7 +81,8 @@ pub struct Rebased {
     pub bytes: u32,
 }
 
-struct Declared {
+#[derive(Clone)]
+pub(super) struct Declared {
     bindings: u32,
     used: Vec<bool>,
     /// The storage buffers `main` reaches, which the pipeline's layout
@@ -608,13 +626,29 @@ impl Pipelines {
     /// shader stage, the memory it gives a workgroup and the lanes its
     /// subgroups hold, every count read from the module it is compiled from.
     pub fn hold(device: &Context, file: &'static str, key: &'static str) -> Result<()> {
-        let declared = declared(file, key, device.core().one_segment())?;
+        let core = device.core();
+        let declared = declared(file, key, core.one_segment())?;
+        core.declared
+            .lock()
+            .expect("declared lock poisoned")
+            .insert(key, declared.clone());
         held(device.core(), key, &declared)?;
         holds_lanes(device.core(), key).map_err(|why| Fault::Shader {
             file,
             entrypoint: key,
             why: why.to_string(),
         })
+    }
+
+    /// Every pipeline asked for so far made, or the first refused, by name.
+    pub fn land(&self) -> Result<()> {
+        for pipeline in self.built.borrow().values() {
+            pipeline.made(None)?;
+            if let Some(rebased) = pipeline.rebased.get() {
+                pipeline.made(Some(rebased))?;
+            }
+        }
+        Ok(())
     }
 
     /// The bind groups made so far: each cache miss
@@ -811,39 +845,6 @@ fn held(core: &Core, name: &str, declared: &Declared) -> Result<()> {
     )
 }
 
-fn descriptor<'a>(
-    name: &'static str,
-    module: &'a wgpu::ShaderModule,
-    layout: &'a wgpu::PipelineLayout,
-) -> wgpu::ComputePipelineDescriptor<'a> {
-    wgpu::ComputePipelineDescriptor {
-        label: Some(name),
-        layout: Some(layout),
-        module,
-        entry_point: Some("main"),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
-    }
-}
-
-fn compile(
-    core: &Arc<Core>,
-    name: &'static str,
-    wgsl: &str,
-    layout: &wgpu::PipelineLayout,
-) -> std::result::Result<wgpu::ComputePipeline, String> {
-    crate::guest::validated(core, "create_compute_pipeline", || {
-        let module = core
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(handed(wgsl)),
-            });
-        core.device
-            .create_compute_pipeline(&descriptor(name, &module, layout))
-    })
-}
-
 /// The bind group layout of a kernel as `declared`: each storage buffer
 /// `main` reaches, read-only as it is declared, and its uniform block at a
 /// dynamic offset (a dispatch's slot of the frames' uniform buffer). One for
@@ -945,7 +946,10 @@ fn build(
         entrypoint: name,
         why,
     };
-    let declared = reflect(&wgsl).map_err(shader)?;
+    let hold = (core.declared.lock())
+        .expect("declared lock poisoned")
+        .remove(name);
+    let declared = hold.map_or_else(|| reflect(&wgsl), Ok).map_err(shader)?;
     let elements = holds_lanes(core, name)
         .and_then(|()| {
             backend_gpu::kernels_slang::elements(backend_gpu::kernels_slang::Target::Wgsl, name)
@@ -985,7 +989,7 @@ fn pipeline_of(
     declared: &Declared,
     rebase: Option<u32>,
     wgsl: &str,
-) -> std::result::Result<(wgpu::ComputePipeline, wgpu::BindGroupLayout), String> {
+) -> std::result::Result<(Making, wgpu::BindGroupLayout), String> {
     let layout = bind_layout(core, layouts, name, declared, rebase);
     let pipelined = core
         .device
@@ -994,8 +998,20 @@ fn pipeline_of(
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-    let pipeline = compile(core, name, wgsl, &pipelined)?;
-    Ok((pipeline, layout))
+    let pipeline = Making::start(
+        core,
+        Ask {
+            label: name,
+            wgsl: handed(wgsl),
+            layout: &pipelined,
+            entry: "main",
+            urgent: true,
+        },
+    );
+    match pipeline.landed() {
+        Some(Err(why)) => Err(why.clone()),
+        _ => Ok((pipeline, layout)),
+    }
 }
 
 /// `pipeline`'s rebased twin ([`Rebased`]): its module with every storage

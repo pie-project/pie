@@ -3,12 +3,10 @@
  * A JavaScript client library for the Pie WebSocket server (Protocol v2).
  *
  * @requires msgpack-lite
- * @requires blake3
  */
 
 import msgpack from 'msgpack-lite';
-import { blake3 } from '@noble/hashes/blake3.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { blake3Hex } from './blake3.js';
 
 function closedBecause(event) {
     const why = 'WebSocket connection closed.';
@@ -50,11 +48,16 @@ class AsyncQueue {
 }
 
 const CHUNK_SIZE = 256 * 1024; // 256 KiB
-/** Writes an ArrayBuffer as msgpack `bin`: a Uint8Array goes out as `bin` only through a Buffer. */
+/** Writes an ArrayBuffer as msgpack `bin`: a Uint8Array goes out as `bin` only through a Buffer, which a tab has none of. */
 const BIN = msgpack.createCodec({ binarraybuffer: true });
 
+/** `bytes` as `BIN` writes them as `bin`, from a Uint8Array or a Buffer. */
+function bin(bytes) {
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
 function hashBytes(bytes) {
-    return bytesToHex(blake3(bytes));
+    return blake3Hex(bytes);
 }
 
 const PROGRAM_EXTENSION = { wasm: 'wasm', py: 'py', js: 'js', mjs: 'js' };
@@ -661,7 +664,7 @@ export class PieClient {
             this.pendingRequests.set(corr_id, { resolve, reject });
 
             try {
-                const encoded = msgpack.encode(msg);
+                const encoded = msgpack.encode(msg, { codec: BIN });
                 this.ws.send(encoded);
             } catch (error) {
                 this.pendingRequests.delete(corr_id);
@@ -675,7 +678,7 @@ export class PieClient {
         if (!this.ws || this.ws.readyState !== this.Socket.OPEN) {
             throw new Error("WebSocket is not connected.");
         }
-        const encoded = msgpack.encode(msg);
+        const encoded = msgpack.encode(msg, { codec: BIN });
         this.ws.send(encoded);
     }
 
@@ -732,12 +735,6 @@ export class PieClient {
      * @returns {Promise<string>}
      */
     async installProgramBytes(programBytes, file) {
-        // msgpack-lite encodes a Node Buffer as `bin`, which is what the
-        // server's `chunk_data` is; a bare Uint8Array would go out as an
-        // array of numbers and the upload would never be answered.
-        if (typeof Buffer !== 'undefined' && !Buffer.isBuffer(programBytes)) {
-            programBytes = Buffer.from(programBytes.buffer, programBytes.byteOffset, programBytes.byteLength);
-        }
         const programHash = hashBytes(programBytes);
 
         const totalChunks = Math.max(1, Math.ceil(programBytes.length / CHUNK_SIZE));
@@ -757,7 +754,7 @@ export class PieClient {
                 file,
                 chunk_index: i,
                 total_chunks: totalChunks,
-                chunk_data: programBytes.slice(start, end),
+                chunk_data: bin(programBytes.subarray(start, end)),
             };
             await this._sendMsg(msg);
         }
@@ -787,7 +784,7 @@ export class PieClient {
                 file_hash: fileHash,
                 chunk_index: i,
                 total_chunks: totalChunks,
-                chunk_data: fileBytes.slice(start, end),
+                chunk_data: bin(fileBytes.subarray(start, end)),
             };
             await this._sendMsg(msg);
         }
@@ -864,11 +861,7 @@ export class PieClient {
     async frames(data) {
         const name = this._nextHandle();
         if (data === undefined) return new Frames(this, name, false);
-        // A Buffer goes out as msgpack bin; a bare Uint8Array as an extension.
-        const bytes = typeof Buffer !== 'undefined' && !Buffer.isBuffer(data)
-            ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-            : data;
-        await this._handleOp({ op: "new", name, kind: { frames: bytes } });
+        await this._handleOp({ op: "new", name, kind: { frames: bin(data) } });
         return new Frames(this, name);
     }
 
@@ -938,9 +931,7 @@ export class PieClient {
                     path: at < 0 ? path : path.slice(0, at),
                     query: at < 0 ? "" : path.slice(at + 1),
                     headers: Object.entries(headers),
-                    // An ArrayBuffer, which `BIN` writes as `bin` with or
-                    // without a Buffer (a tab has none).
-                    body: { inline: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) },
+                    body: { inline: bin(bytes) },
                     props: {},
                     session: null,
                 }, { codec: BIN }));
@@ -975,7 +966,7 @@ export class PieClient {
             inferlet,
             input: JSON.stringify(input),
             capture_outputs: captureOutputs,
-            files,
+            files: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, bin(bytes)])),
             handles: names(handles),
             returns: names(returns),
         };

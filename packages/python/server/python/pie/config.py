@@ -119,6 +119,8 @@ class EngineConfig:
     max_context: Optional[int] = None
     # The most patches of pictures one fire reads: a larger picture is scaled down.
     max_patches: Optional[int] = None
+    # The most sequences one fire carries; fewer load faster and hold less memory.
+    max_lanes: Optional[int] = None
     measure: Optional[bool] = None
     profile: Optional[str | os.PathLike[str]] = None
     kernels_dir: Optional[str | os.PathLike[str]] = None
@@ -199,6 +201,7 @@ class Config:
         put(engine, "tensor_parallel_size", e.tensor_parallel_size)
         put(engine, "max_context", e.max_context)
         put(engine, "max_patches", e.max_patches)
+        put(engine, "max_lanes", e.max_lanes)
         put(engine, "measure", e.measure)
         put(engine, "profile", e.profile)
         put(engine, "kernels_dir", e.kernels_dir)

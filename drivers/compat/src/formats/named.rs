@@ -569,10 +569,10 @@ pub(crate) mod tests {
         assert_eq!(stops, [DEEPSEEK_END_OF_SENTENCE, DEEPSEEK_END_OF_TURN]);
     }
 
-    /// Each route `drivers/README.md` lists, as `(program, driver)`: the
+    /// Each route `drivers/ROUTES.md` lists, as `(program, driver)`: the
     /// program's spelling (`qwen3(size=8b)`) and its driver's name.
     fn routes() -> Vec<(String, String)> {
-        let readme = include_str!("../../../README.md");
+        let readme = include_str!("../../../ROUTES.md");
         readme
             .lines()
             .filter_map(|line| {

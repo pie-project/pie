@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::oneshot;
@@ -224,6 +224,35 @@ pub fn precompile_component(engine: &WasmEngine, wasm_binary: &[u8]) -> Result<V
     engine
         .precompile_component(wasm_binary)
         .map_err(|e| anyhow!("precompiling the component: {e}"))
+}
+
+/// Components handed over already compiled, by the digest of their source.
+static PRECOMPILED: Mutex<Vec<(blake3::Hash, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Hand over `source`, a driver's component, already compiled for this
+/// runtime's engine (`precompile_component`): a boot runs it twice, once to
+/// ask the driver its passes and once to serve it, and compiles it each time.
+pub fn add_precompiled(source: &[u8], compiled: Vec<u8>) {
+    let mut held = PRECOMPILED.lock().unwrap();
+    let digest = blake3::hash(source);
+    held.retain(|(of, _)| *of != digest);
+    held.push((digest, compiled));
+}
+
+/// The component of `source` handed over compiled; none where none was, or
+/// where the engine refuses it, which says so.
+pub(crate) fn precompiled(engine: &WasmEngine, source: &[u8]) -> Option<Component> {
+    let held = PRECOMPILED.lock().unwrap();
+    if held.is_empty() {
+        return None;
+    }
+    let digest = blake3::hash(source);
+    let (_, compiled) = held.iter().find(|(of, _)| *of == digest)?;
+    deserialize_component(engine, compiled)
+        .inspect_err(|e| {
+            tracing::warn!("a precompiled driver does not load ({e:#}); compiling it instead");
+        })
+        .ok()
 }
 
 /// A script program's source, handed to its language component at launch.
@@ -580,6 +609,9 @@ pub async fn compile_wasm_component(
 ) -> Result<Component> {
     let engine = engine.clone();
     let compile = move || {
+        if let Some(component) = precompiled(&engine, &wasm_binary) {
+            return Ok(component);
+        }
         let component = Component::from_binary(&engine, &wasm_binary)
             .map_err(|e| anyhow!(crate::bootstrap::sandbox_refusal(&e)))?;
         initialize_images(&component)?;

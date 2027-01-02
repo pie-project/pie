@@ -1,6 +1,6 @@
 {
   "name": "@pie-project/client",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "JavaScript client for Pie",
   "type": "module",
   "main": "src/index.js",
@@ -14,7 +14,6 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@noble/hashes": "^2.2.0",
     "msgpack-lite": "^0.2.4"
   },
   "devDependencies": {
