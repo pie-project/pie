@@ -371,10 +371,13 @@ pub struct Elsewhere<'a> {
     pub commit: &'a str,
     /// Its path there.
     pub file: &'a str,
+    /// The file beside it that is read with it: a vocabulary's merges.
+    pub with: Option<&'a str>,
 }
 
-/// The file `elsewhere` names, which an import reads at `path`; none where it
-/// names no release at a commit, or `path` ends otherwise than the file.
+/// The file `elsewhere` names, or its vocabulary and merges (`vocab.json+merges.txt`),
+/// which an import reads at `path`; none where it names no release at a
+/// commit, or `path` ends otherwise than the file.
 pub(crate) fn held_at<'a>(elsewhere: &'a str, path: &'a str) -> Option<Elsewhere<'a>> {
     let (release, file) = elsewhere.split_once(':').unwrap_or((elsewhere, path));
     let (repo, commit) = release.split_once('@')?;
@@ -384,12 +387,28 @@ pub(crate) fn held_at<'a>(elsewhere: &'a str, path: &'a str) -> Option<Elsewhere
     };
     let (org, name) = repo.split_once('/')?;
     let ends = |at: &str| at.is_empty() || at.ends_with('/');
+    // (a vocabulary is JSON: a `+` in any other file's name is its own)
+    let pair = |at: &'a str| {
+        at.split_once('+')
+            .filter(|(vocab, _)| vocab.ends_with(".json"))
+    };
+    let (file, with, path) = match (pair(file), pair(path)) {
+        (None, None) => (file, None, path),
+        (Some((vocab, merges)), Some((path, beside))) => {
+            let folder = |at: &'a str| at.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let paired = folder(vocab) == folder(merges) && named(merges);
+            let lie = path.strip_suffix(vocab)? == beside.strip_suffix(merges)?;
+            (vocab, (paired && lie).then_some(Some(merges))?, path)
+        }
+        _ => return None,
+    };
     let whole = named(org) && named(name) && !name.contains('/') && named(file);
     let pinned = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
     (whole && pinned && path.strip_suffix(file).is_some_and(ends)).then_some(Elsewhere {
         repo,
         commit,
         file,
+        with,
     })
 }
 
@@ -441,6 +460,16 @@ mod tests {
             held(&format!("org/repo@{commit}:a.json"), "beside/a.json"),
             Some(format!("org/repo {commit} a.json"))
         );
+        let pair = format!("org/repo@{commit}:vocab.json+merges.txt");
+        let of = held_at(&pair, "beside/vocab.json+beside/merges.txt").unwrap();
+        assert_eq!((of.file, of.with), ("vocab.json", Some("merges.txt")));
+        for apart in [
+            "a/vocab.json+b/merges.txt",
+            "vocab.json",
+            "a.json+merges.txt",
+        ] {
+            assert_eq!(held_at(&pair, apart), None, "{apart}");
+        }
         for refused in ["org/repo", "org/repo:a.json", "org/repo@main:a.json"] {
             assert_eq!(held(refused, "a.json"), None, "{refused}");
         }

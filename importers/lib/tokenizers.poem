@@ -1,0 +1,6 @@
+# Where the tokenizers of picture models' text encoders lie, for a release
+# that holds its weights alone: each a file of a release that holds the same
+# one, read at one commit (`b.read_tokenizer(..., elsewhere = ...)`).
+
+# CLIP's: SD 1.5's encoder and both of SDXL's read it.
+CLIP_TOKENIZER = "openai/clip-vit-large-patch14@32bd64288804d66eefd0ccbe215aa642df71cc41:vocab.json+merges.txt"

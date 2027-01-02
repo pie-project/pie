@@ -18,7 +18,8 @@ use tokenizer::{Candidate, Source, Specials, Tokenizer, TokenizerSpec};
 
 /// Every tokenizer `program` states, by its field's name, read against the
 /// checkpoint at `weights` (a directory or one checkpoint file), or, for a
-/// field `outside` names, against the file it gives.
+/// field `outside` names, against the file it gives, or the vocabulary and
+/// merges (`<folder>/vocab.json+merges.txt`).
 fn read_all(
     program: &poem::star::Program,
     weights: &Path,
@@ -30,7 +31,11 @@ fn read_all(
         .map(|(field, (spec, candidates))| {
             let of = || format!("the tokenizer `s.{field}`");
             let tokenizer = match outside.get(field) {
-                Some(file) => Some(Place::File(file.clone()).read(spec)),
+                Some(at) => {
+                    let name = at.file_name().unwrap_or_default().to_string_lossy();
+                    let folder = at.parent().unwrap_or(Path::new(""));
+                    held(spec, &[name.into_owned()], folder).transpose()
+                }
                 None => held(spec, candidates, weights).transpose(),
             };
             let tokenizer = tokenizer.transpose().with_context(of)?;

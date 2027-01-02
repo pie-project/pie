@@ -55,11 +55,16 @@ struct Of {
     repo: String,
     commit: String,
     file: String,
+    with: Option<String>,
 }
 
 impl std::fmt::Display for Of {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "`{}` of {} at {}", self.file, self.repo, self.commit)
+        write!(f, "`{}`", self.file)?;
+        if let Some(with) = &self.with {
+            write!(f, " and `{with}`")?;
+        }
+        write!(f, " of {} at {}", self.repo, self.commit)
     }
 }
 
@@ -69,6 +74,7 @@ impl From<Elsewhere<'_>> for Of {
             repo: of.repo.to_string(),
             commit: of.commit.to_string(),
             file: of.file.to_string(),
+            with: of.with.map(str::to_string),
         }
     }
 }
@@ -79,7 +85,8 @@ impl Need {
         Need {
             path: path.to_string(),
             tokenizer: (what != path).then(|| what.to_string()),
-            command: of.map(|Elsewhere { repo, commit, file }| {
+            command: of.map(|Elsewhere { repo, commit, file, with }| {
+                let path = with.and_then(|_| path.split_once('+')).map_or(path, |(at, _)| at);
                 let under = dir.join(path.strip_suffix(file).unwrap_or_default());
                 let under = under.display().to_string();
                 let under = under.trim_end_matches(['/', '\\']);
@@ -95,7 +102,10 @@ impl Need {
                         )
                     }
                     None => {
-                        format!("hf download {repo} {file} --revision {commit} --local-dir {under}")
+                        let with = with.map_or(String::new(), |with| format!(" {with}"));
+                        format!(
+                            "hf download {repo} {file}{with} --revision {commit} --local-dir {under}"
+                        )
                     }
                 }
             }),
@@ -120,19 +130,22 @@ pub fn named_by_files(dir: &Path) -> Option<runtime::arch::Arch> {
     reading.next().filter(|_| reading.next().is_none())
 }
 
-/// What `program` reads of the release in the folder `dir`: `None` on
+/// What `program` reads of the release at `path`, its folder or the one file
+/// of its weights, which a tokenizer alone is looked for beside: `None` on
 /// [`Fetch::Told`] and [`Fetch::Unasked`], where some is still to be fetched.
 ///
 /// # Errors
 ///
 /// Some of it is neither held nor fetched: all of that, each with the command
 /// that fetches it.
-pub fn gather(program: &Program, dir: &Path, fetch: Fetch) -> Result<Option<Beside>> {
-    if let Some((file, why)) = program.refused_at(dir) {
+pub fn gather(program: &Program, path: &Path, fetch: Fetch) -> Result<Option<Beside>> {
+    let folder = path.is_dir().then_some(path);
+    let dir = folder.unwrap_or_else(|| path.parent().unwrap_or(Path::new("")));
+    if let Some((file, why)) = folder.and_then(|dir| program.refused_at(dir)) {
         bail!("{}: `{file}`: {why}", crate::ui::short_path(dir));
     }
     let mut beside = Beside {
-        files: program.files_read_at(dir).map(<[Vec<String>]>::to_vec),
+        files: (folder.and_then(|dir| program.files_read_at(dir))).map(<[Vec<String>]>::to_vec),
         ..Beside::default()
     };
     let mut needs: Vec<Need> = Vec::new();
@@ -156,7 +169,7 @@ pub fn gather(program: &Program, dir: &Path, fetch: Fetch) -> Result<Option<Besi
     }
     // (a tokenizer no release is named for is its compiling's to refuse)
     needs.extend(
-        (runtime::model::tokenizers::lacked(program, dir)?.iter())
+        (runtime::model::tokenizers::lacked(program, path)?.iter())
             .map(|(field, path)| Need::of(program, field, path, dir))
             .filter(|need| need.of.is_some()),
     );
@@ -179,7 +192,8 @@ pub fn gather(program: &Program, dir: &Path, fetch: Fetch) -> Result<Option<Besi
     };
     needs.retain(|need| {
         let held = (need.of.as_ref()).and_then(|of| cached(&cache()?, of));
-        let held = held.filter(|at| lacks(at).is_ok_and(|lacks| lacks.is_empty()));
+        let held = held
+            .filter(|at| need.tokenizer.is_some() || lacks(at).is_ok_and(|lacks| lacks.is_empty()));
         let Some(at) = held else {
             return true;
         };
@@ -256,7 +270,9 @@ fn refusal(dir: &Path, needs: &[Need], why: &str) -> String {
 /// `hf download` of the file `of` into its cache.
 fn hf(of: &Of) -> Command {
     let mut hf = Command::new("hf");
-    hf.args(["download", &of.repo, &of.file, "--revision", &of.commit])
+    hf.args(["download", &of.repo, &of.file])
+        .args(&of.with)
+        .args(["--revision", &of.commit])
         .stdin(Stdio::null());
     hf
 }
@@ -270,6 +286,9 @@ fn fetched(of: &Of) -> Option<PathBuf> {
             .then(|| cached(&cache()?, of))?
     };
     let at = lay(of)?;
+    if of.with.is_some() {
+        return Some(at);
+    }
     for shard in lacks(&at).ok()? {
         let name = shard.file_name()?.to_str()?;
         let folder = (of.file.rsplit_once('/')).map_or(String::new(), |(f, _)| format!("{f}/"));
@@ -317,7 +336,11 @@ fn size(of: &Of) -> Result<String, String> {
         return Err(format!("`hf` says of {}: {}", of.repo, why.trim()));
     }
     let listed = serde_json::from_slice::<serde_json::Value>(&asked.stdout).ok();
-    let large = listed.and_then(|files| Some(files.get(0)?.get("size")?.as_str()?.to_string()));
+    let large = listed.and_then(|files| {
+        let sizes = files.as_array()?.iter();
+        let sizes: Option<Vec<_>> = sizes.map(|file| file.get("size")?.as_str()).collect();
+        Some(sizes?.join(" and ")).filter(|sizes| !sizes.is_empty())
+    });
     Ok(large.unwrap_or_else(|| "size unknown".to_string()))
 }
 
@@ -334,11 +357,22 @@ fn cache() -> Option<PathBuf> {
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")))
 }
 
-/// The file `of` in `cache`, of the commit it is read at.
+/// The file `of` in `cache`, of the commit it is read at; a vocabulary and its
+/// merges as `<folder>/vocab.json+merges.txt`.
 fn cached(cache: &Path, of: &Of) -> Option<PathBuf> {
     let held = cache.join(format!("models--{}", of.repo.replace('/', "--")));
-    let at = held.join("snapshots").join(&of.commit).join(&of.file);
-    at.is_file().then_some(at)
+    let held = held.join("snapshots").join(&of.commit);
+    let at = held.join(&of.file);
+    let Some(with) = &of.with else {
+        return at.is_file().then_some(at);
+    };
+    let with = held.join(with);
+    let pair = format!(
+        "{}+{}",
+        at.file_name()?.to_str()?,
+        with.file_name()?.to_str()?
+    );
+    (at.is_file() && with.is_file()).then(|| at.with_file_name(pair))
 }
 
 #[cfg(test)]
@@ -360,6 +394,7 @@ mod tests {
                 repo: repo.to_string(),
                 commit: commit.to_string(),
                 file: file.to_string(),
+                with: None,
             };
             std::fs::read_to_string(cached(cache.path(), &of)?).ok()
         };
