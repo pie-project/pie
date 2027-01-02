@@ -30,7 +30,7 @@
 use std::sync::Arc;
 
 use engine::placement::Placement;
-use poem_ir::check::classes::{ClassTable, fact_width, resolve_classes};
+use poem_ir::check::classes::{ClassTable, MAX_FACT_WORDS, fact_word_count, resolve_classes};
 use poem_ir::{
     Attn, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear, Operands,
     Operation, RuntimeInput, Split, TapKind, Trace, Turn, Ty, ValueId,
@@ -368,8 +368,7 @@ struct Word {
 impl Needs {
     /// (a trace no plan is made of runs by its guards alone)
     fn of(trace: &Trace) -> Needs {
-        const PLANNED: usize = 20;
-        let planned = fact_width(trace) <= PLANNED;
+        let planned = fact_word_count(trace) <= MAX_FACT_WORDS;
         Needs(planned.then(|| resolve_classes(trace).ok()).flatten())
     }
 
