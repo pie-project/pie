@@ -72,8 +72,6 @@ pub use poem_ir::RowAxis;
 pub use pq::PqTree;
 pub use stream::StreamPlan;
 
-pub(crate) const MAX_FACTS: usize = 20;
-
 pub const MAX_CLASSES: usize = u8::MAX as usize + 1;
 
 pub fn compile(
@@ -134,12 +132,12 @@ fn planned(
     temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order, carves)
 }
 
-/// Whether the class sweep takes the fact bits `trace` guards on: past them no
-/// budget and no device plans it.
+/// Whether the class sweep takes the fact words a lane of `trace` may hold: past
+/// them no budget and no device plans it.
 pub fn swept(trace: &Trace) -> Result<(), Error> {
-    let facts = poem_ir::fact_width(trace);
-    match facts > MAX_FACTS {
-        true => Err(Error::TooManyFacts { facts }),
+    let words = poem_ir::fact_word_count(trace);
+    match words > poem_ir::MAX_FACT_WORDS {
+        true => Err(Error::TooManyFactWords { words }),
         false => Ok(()),
     }
 }
@@ -502,7 +500,7 @@ mod tests {
 
         assert_eq!(
             compile(&b.trace, &Budget::new(4, 16), &DeviceProfile::default()),
-            Err(Error::TooManyFacts { facts: 21 }),
+            Err(Error::TooManyFactWords { words: 1 << 21 }),
         );
     }
 }

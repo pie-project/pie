@@ -350,6 +350,17 @@ impl Shell {
             );
             facts.word(&request)
         };
+        // Forms whose lanes run the same ops fire the same kernels: of a
+        // program's sets of switches (its readings beside each slot and
+        // layer a request may name), most state a switch their reading
+        // never asks for, and one of each class is walked.
+        let classes = &self.compiled.classes;
+        let class = |word: u64| classes.class_of(word & classes.mask).ok_or(word);
+        let mut walked_forms = std::collections::HashSet::new();
+        forms.retain(|&form| {
+            let runs = [1, 2].map(|rows| class(word(rows, form)));
+            walked_forms.insert((form.drafts, form.scores, form.adapted, runs))
+        });
         // The walk's lanes name slot refs, as the runtime's do: each shape's
         // first slot past the engine's tables run (the null chunk and the
         // tables, chunks 0..1+tables, are no slot's), inside the pool
