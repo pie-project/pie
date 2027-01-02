@@ -1,6 +1,6 @@
 pub mod classes;
 
-pub use classes::{fact_width, resolve_classes};
+pub use classes::{MAX_FACT_WORDS, fact_width, fact_word_count, resolve_classes};
 
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
