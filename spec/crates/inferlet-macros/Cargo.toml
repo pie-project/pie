@@ -1,0 +1,17 @@
+[package]
+name = "inferlet-macros"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+draft = []
+
+[dependencies]
+spec-macros.workspace = true

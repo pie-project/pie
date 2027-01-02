@@ -1,0 +1,16 @@
+[package]
+name = "cluster"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["state?/draft"]
+state = ["dep:state"]
+
+[dependencies]
+spec-macros.workspace = true
+state = { workspace = true, optional = true }

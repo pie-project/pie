@@ -1,0 +1,15 @@
+[package]
+name = "profile"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["target/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+target.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "vulkan"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["program/draft", "device/draft", "command/draft", "target/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+program.workspace = true
+device.workspace = true
+command.workspace = true
+target.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "inferlet"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["inferlet-macros/draft", "tensor-dsl/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+inferlet-macros.workspace = true
+tensor-dsl.workspace = true

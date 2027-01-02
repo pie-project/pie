@@ -1,0 +1,27 @@
+[package]
+name = "server"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["runtime/draft", "shard/draft", "inferlet-host/draft", "model/draft", "tensor-ir/draft", "batch/draft", "units/draft", "client?/draft", "cluster?/draft", "policy-host?/draft"]
+client = ["dep:client"]
+cluster = ["dep:cluster"]
+policy-host = ["dep:policy-host"]
+
+[dependencies]
+spec-macros.workspace = true
+batch.workspace = true
+inferlet-host.workspace = true
+model.workspace = true
+runtime.workspace = true
+shard.workspace = true
+tensor-ir.workspace = true
+units.workspace = true
+client = { workspace = true, optional = true }
+cluster = { workspace = true, optional = true }
+policy-host = { workspace = true, optional = true }

@@ -1,0 +1,28 @@
+[package]
+name = "shard"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["batch/draft", "command/draft", "comm/draft", "compiler/draft", "device/draft", "program/draft", "state/draft", "tensor/draft", "tensor-ir/draft", "topology/draft", "validator/draft", "weights/draft", "state-transfer?/draft"]
+remote-state = ["dep:state-transfer"]
+
+[dependencies]
+spec-macros.workspace = true
+batch.workspace = true
+command.workspace = true
+comm.workspace = true
+compiler.workspace = true
+device.workspace = true
+program.workspace = true
+state.workspace = true
+tensor.workspace = true
+tensor-ir.workspace = true
+topology.workspace = true
+validator.workspace = true
+weights.workspace = true
+state-transfer = { workspace = true, optional = true }

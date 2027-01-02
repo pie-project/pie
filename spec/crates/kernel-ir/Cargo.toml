@@ -1,0 +1,16 @@
+[package]
+name = "kernel-ir"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["dtype/draft", "tensor/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+dtype.workspace = true
+tensor.workspace = true

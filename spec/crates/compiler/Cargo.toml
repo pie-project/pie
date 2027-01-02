@@ -1,0 +1,31 @@
+[package]
+name = "compiler"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["batch/draft", "command/draft", "profile/draft", "program/draft", "state/draft", "target/draft", "tensor/draft", "tensor-ir/draft", "topology/draft", "kernel-ir?/draft", "kernel-lib?/draft", "kernel-codegen?/draft", "compiler-xla?/draft", "compiler-cerebras?/draft"]
+portable = ["dep:kernel-ir", "dep:kernel-lib", "dep:kernel-codegen"]
+xla = ["dep:compiler-xla"]
+cerebras = ["dep:compiler-cerebras"]
+
+[dependencies]
+spec-macros.workspace = true
+batch.workspace = true
+command.workspace = true
+profile.workspace = true
+program.workspace = true
+state.workspace = true
+target.workspace = true
+tensor.workspace = true
+tensor-ir.workspace = true
+topology.workspace = true
+kernel-ir = { workspace = true, optional = true }
+kernel-lib = { workspace = true, optional = true }
+kernel-codegen = { workspace = true, optional = true }
+compiler-xla = { workspace = true, optional = true }
+compiler-cerebras = { workspace = true, optional = true }

@@ -1,0 +1,15 @@
+[package]
+name = "comm"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["topology/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+topology.workspace = true

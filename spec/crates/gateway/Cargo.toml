@@ -1,0 +1,16 @@
+[package]
+name = "gateway"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["client/draft", "cluster/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+client.workspace = true
+cluster.workspace = true

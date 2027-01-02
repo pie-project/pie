@@ -1,0 +1,19 @@
+[package]
+name = "compiler-xla"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["profile/draft", "program/draft", "target/draft", "tensor/draft", "tensor-ir/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+profile.workspace = true
+program.workspace = true
+target.workspace = true
+tensor.workspace = true
+tensor-ir.workspace = true

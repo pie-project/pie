@@ -1,0 +1,27 @@
+[package]
+name = "inferlet-host"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["tensor-dsl/draft", "tensor-ir/draft", "tokenizer?/draft", "grammar?/draft", "media?/draft", "web?/draft"]
+tokenizer = ["dep:tokenizer"]
+grammar = ["dep:grammar", "tokenizer"]
+media = ["media-image", "media-video", "media-audio"]
+media-image = ["dep:media", "media/image"]
+media-video = ["dep:media", "media/video"]
+media-audio = ["dep:media", "media/audio"]
+web = ["dep:web"]
+
+[dependencies]
+spec-macros.workspace = true
+tensor-dsl.workspace = true
+tensor-ir.workspace = true
+grammar = { workspace = true, optional = true }
+media = { workspace = true, optional = true }
+tokenizer = { workspace = true, optional = true }
+web = { workspace = true, optional = true }

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["tools/spec-macros"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+spec-macros = { path = "tools/spec-macros" }
+program = { path = "crates/program" }
+batch = { path = "crates/batch" }
+client = { path = "crates/client" }
+cluster = { path = "crates/cluster" }
+comm = { path = "crates/comm" }
+command = { path = "crates/command" }
+compiler = { path = "crates/compiler" }
+compiler-cerebras = { path = "crates/compiler-cerebras" }
+compiler-xla = { path = "crates/compiler-xla" }
+device = { path = "crates/device" }
+dtype = { path = "crates/dtype" }
+grammar = { path = "crates/grammar" }
+inferlet-host = { path = "crates/inferlet-host" }
+inferlet-macros = { path = "crates/inferlet-macros" }
+kernel-codegen = { path = "crates/kernel-codegen" }
+kernel-ir = { path = "crates/kernel-ir" }
+kernel-lib = { path = "crates/kernel-lib" }
+media = { path = "crates/media" }
+model = { path = "crates/model" }
+policy-host = { path = "crates/policy-host" }
+profile = { path = "crates/profile" }
+runtime = { path = "crates/runtime" }
+shard = { path = "crates/shard" }
+state = { path = "crates/state" }
+state-transfer = { path = "crates/state-transfer" }
+target = { path = "crates/target" }
+tensor = { path = "crates/tensor" }
+tensor-dsl = { path = "crates/tensor-dsl" }
+tensor-ir = { path = "crates/tensor-ir" }
+tokenizer = { path = "crates/tokenizer" }
+topology = { path = "crates/topology" }
+units = { path = "crates/units" }
+validator = { path = "crates/validator" }
+waker = { path = "crates/waker" }
+web = { path = "crates/web" }
+weights = { path = "crates/weights" }
+ztensor = { path = "crates/ztensor" }

@@ -1,0 +1,4 @@
+# The hardware description library shares its name with Cargo's build directory.
+!/crates/target/
+!/crates/target/**
+/target/

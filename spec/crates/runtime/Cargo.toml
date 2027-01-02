@@ -1,0 +1,19 @@
+[package]
+name = "runtime"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["batch/draft", "state/draft", "waker/draft", "web?/draft"]
+web = ["dep:web"]
+
+[dependencies]
+spec-macros.workspace = true
+batch.workspace = true
+state.workspace = true
+waker.workspace = true
+web = { workspace = true, optional = true }

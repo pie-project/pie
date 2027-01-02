@@ -1,0 +1,19 @@
+[package]
+name = "validator"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["batch/draft", "state/draft", "tensor/draft", "tensor-ir/draft", "topology/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+batch.workspace = true
+state.workspace = true
+tensor.workspace = true
+tensor-ir.workspace = true
+topology.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "xla"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["program/draft", "device/draft", "target/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+program.workspace = true
+device.workspace = true
+target.workspace = true

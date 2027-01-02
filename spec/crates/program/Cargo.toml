@@ -1,0 +1,18 @@
+[package]
+name = "program"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["command/draft", "target/draft", "tensor/draft", "topology/draft"]
+
+[dependencies]
+spec-macros.workspace = true
+command.workspace = true
+target.workspace = true
+tensor.workspace = true
+topology.workspace = true

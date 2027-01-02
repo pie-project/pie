@@ -1,0 +1,18 @@
+[package]
+name = "media"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = []
+image = []
+dsp = []
+audio = ["dsp"]
+video = []
+
+[dependencies]
+spec-macros.workspace = true

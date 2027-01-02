@@ -1,0 +1,18 @@
+[package]
+name = "controller"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+draft = ["cluster/draft", "units/draft", "policy-host?/draft"]
+policy-host = ["dep:policy-host"]
+
+[dependencies]
+spec-macros.workspace = true
+cluster.workspace = true
+units.workspace = true
+policy-host = { workspace = true, optional = true }
