@@ -64,6 +64,7 @@ impl ClipRows {
 #[derive(Debug, Clone, Copy)]
 struct VoxelAt {
     grid: u64,
+    adapters: u64,
     token_grid: u64,
     slots: u64,
     seat: VoxelSeat,
@@ -245,6 +246,8 @@ pub struct VoxelHandles {
     /// element.
     pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
+    /// Each clip's lane's adapter, where a lane of the fire carries one.
+    pub adapters: Option<Tensor>,
     pub token_grid: Option<Tensor>,
     /// Each band's piece ids, a row a clip (`Pools::bands`).
     pub slots: Vec<Tensor>,
@@ -321,6 +324,8 @@ pub struct PackingFire<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct VoxelFire<'a> {
     pub grid: &'a [i32],
+    /// An adapter's id a clip, `-1` for none; empty where no lane has one.
+    pub adapters: &'a [i32],
     pub token_grid: &'a [i32],
     pub slots: &'a [i32],
     /// Each voxel input's id, in the seat's order, and the rows the host
@@ -1039,6 +1044,7 @@ impl Inputs {
             .collect();
         let voxels = voxel.map(|seat| VoxelAt {
             grid: take(seat.clips * 4 * 4, Scales::WHOLE),
+            adapters: take(seat.clips * 4, Scales::WHOLE),
             token_grid: if seat.token_patch.is_some() {
                 take(seat.clips * 4 * 4, Scales::WHOLE)
             } else {
@@ -1284,12 +1290,13 @@ impl Inputs {
         }
         if let Some(VoxelAt {
             grid,
+            adapters,
             token_grid,
             slots,
             seat: _,
         }) = voxels
         {
-            for field in [grid, token_grid, slots] {
+            for field in [grid, adapters, token_grid, slots] {
                 at(field);
             }
         }
@@ -1968,6 +1975,7 @@ impl Inputs {
                         staged.inputs.len().max(staged.payloads.len()) as u64,
                         self.clips.len() as u64,
                     ),
+                    ("voxel clip adapters", staged.adapters.len() as u64, clips),
                     (
                         "voxel token grid",
                         (staged.token_grid.len() / 4) as u64,
@@ -1993,6 +2001,7 @@ impl Inputs {
                 }
                 self.store.write(at.grid, bytes_of(staged.grid))?;
                 self.store.write(at.slots, bytes_of(staged.slots))?;
+                self.store.write(at.adapters, bytes_of(staged.adapters))?;
                 if !staged.token_grid.is_empty() {
                     self.store
                         .write(at.token_grid, bytes_of(staged.token_grid))?;
@@ -2030,6 +2039,16 @@ impl Inputs {
                         4,
                         Dtype::I32,
                     ),
+                    adapters: if staged.adapters.is_empty() {
+                        None
+                    } else {
+                        Some(i32s(
+                            handles,
+                            self.store.view(),
+                            self.store.at(at.adapters),
+                            clips32,
+                        )?)
+                    },
                     token_grid: seat.token_patch.is_some().then(|| {
                         Tensor::new(
                             handles

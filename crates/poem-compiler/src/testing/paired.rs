@@ -1719,6 +1719,10 @@ pub const UNPAIRED: &[(&str, &str)] = &[
         "a carried clip's frames, which need the fire before",
     ),
     ("conv.grid", "a clip's extent, no row"),
+    (
+        "conv.of_clip",
+        "read where an adapter corrects a clip, and no case serves one",
+    ),
 ];
 
 /// A case as a program, and its parts' columns as the last recording had them.

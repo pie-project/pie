@@ -1119,14 +1119,23 @@ fn try_bind_builtin(
             }
             let is_adapter_routes = |v: ValueId| match values.get(v.0 as usize).map(|d| &d.def) {
                 Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes)) => true,
-                Some(poem_ir::Def::Op(n)) => matches!(
-                    m.trace.nodes.get(*n as usize).map(|node| &node.op),
-                    Some(Operation::Gather(poem_ir::Gather::Rows { x, .. }))
-                        if matches!(
-                            values.get(x.0 as usize).map(|d| &d.def),
-                            Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes))
-                        )
-                ),
+                Some(poem_ir::Def::Op(n)) => {
+                    matches!(
+                        m.trace.nodes.get(*n as usize).map(|node| &node.op),
+                        Some(Operation::Gather(poem_ir::Gather::Rows { x, .. }))
+                            if matches!(
+                                values.get(x.0 as usize).map(|d| &d.def),
+                                Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes))
+                            )
+                    ) || matches!(
+                        m.trace.nodes.get(*n as usize).map(|node| &node.op),
+                        Some(Operation::Conv(poem_ir::Conv::OfClip { x, .. }))
+                            if matches!(
+                                values.get(x.0 as usize).map(|d| &d.def),
+                                Some(poem_ir::Def::Input(poem_ir::RuntimeInput::ClipAdapters))
+                            )
+                    )
+                }
                 _ => false,
             };
             if !is_adapter_routes(routes) {

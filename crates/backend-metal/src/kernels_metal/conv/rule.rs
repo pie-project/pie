@@ -137,6 +137,33 @@ pub fn derive_grid(
     )
 }
 
+/// `ops::conv::of_clip`; `base` is `y`'s row 0 in `grid`'s fire-wide rows.
+pub fn of_clip(ctx: &Ctx<'_>, x: Tensor, grid: Tensor, y: Tensor, base: u32) -> Result<(), Error> {
+    const OP: &str = "conv.of_clip";
+    if [x, grid, y].iter().any(|at| at.dtype != Dtype::I32) || grid.width != 4 {
+        return Err(refuse(
+            OP,
+            "an i32 a clip, a [clips, 4] i32 table and i32 rows",
+        ));
+    }
+    if x.rows != grid.rows {
+        return Err(refuse(OP, "as many rows as the table has clips"));
+    }
+    if y.rows == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(FILE, "of_clip").apply(Grid::of([y.rows, 1, 1], [256.min(y.rows), 1, 1])),
+        &[
+            x.arg(),
+            grid.arg(),
+            y.arg_mut(),
+            stated(OP, grid.rows)?.arg(),
+            stated(OP, base)?.arg(),
+        ],
+    )
+}
+
 /// `ops::conv::cells`; `base` is `y`'s row 0 in `tgrid`'s fire-wide rows.
 pub fn cells(
     ctx: &Ctx<'_>,

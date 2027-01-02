@@ -308,8 +308,9 @@ fn fewest_stretches(
 /// the first block). A lone feed, live across none, keeps its stretch: it
 /// moving would cut a stretch and spare nothing. And a block moves only
 /// where none of what it reads would live longer for it: each is a runtime
-/// input, a weight or a cache, is written by a block that only feeds
-/// another axis too, or is read again at or past where the block lands.
+/// input, a weight or a cache, is written by blocks that only feed another
+/// axis too (every arm of a merge: a product and its adapter's correction
+/// of it), or is read again at or past where the block lands.
 fn sink(
     trace: &Trace,
     blocks: &[std::ops::Range<u32>],
@@ -394,19 +395,17 @@ fn sink(
             trace.nodes[i as usize].op.inputs(&mut ins);
             read.extend(ins.iter().copied());
         }
-        let outlives = read.iter().all(|v| match &trace.values[v.0 as usize].def {
-            Def::Op(i) => {
-                let p = block_of[*i as usize];
-                p == b
-                    || feeds[p]
-                    || readers[v.0 as usize]
-                        .iter()
-                        .any(|&r| r != b && pos[r] >= target)
-            }
-            Def::Merge(_) => readers[v.0 as usize]
+        // (the arms of a merge, each written where its rows are)
+        let mut written = Vec::new();
+        let outlives = read.iter().all(|&v| {
+            written.clear();
+            writers(trace, v, &mut written);
+            written.iter().all(|&i| {
+                let p = block_of[i as usize];
+                p == b || feeds[p]
+            }) || readers[v.0 as usize]
                 .iter()
-                .any(|&r| r != b && pos[r] >= target),
-            _ => true,
+                .any(|&r| r != b && pos[r] >= target)
         });
         if !outlives {
             continue;
@@ -418,6 +417,20 @@ fn sink(
         }
     }
     order
+}
+
+/// The ops that write `v`: its own, or those of each arm it merges; none for
+/// what the fire is handed (an input, a weight, a cache).
+fn writers(trace: &Trace, v: ValueId, out: &mut Vec<u32>) {
+    match &trace.values[v.0 as usize].def {
+        Def::Op(i) => out.push(*i),
+        Def::Merge(arms) => {
+            for (arm, _) in arms {
+                writers(trace, *arm, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `trace` with its ops in `order`, a permutation of their indices that

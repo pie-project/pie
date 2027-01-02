@@ -1092,6 +1092,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 })
             }
 
+            Def::Input(RuntimeInput::ClipAdapters) => {
+                panic!("value {at} reads its clips' adapters, which this backend stages none of")
+            }
             Def::Input(RuntimeInput::Patches) => self.fire.patches.unwrap_or_else(|| {
                 panic!("value {at} reads this fire's patch rows, which no lane of it submitted")
             }),

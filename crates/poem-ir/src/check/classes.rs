@@ -461,6 +461,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
         let mut walk = Walk {
             trace,
             class: c,
+            word,
             node: vec![false; trace.nodes.len()],
             value: vec![false; trace.values.len()],
             read: vec![false; trace.values.len()],
@@ -563,6 +564,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
 struct Walk<'a> {
     trace: &'a Trace,
     class: usize,
+    word: u64,
     node: Vec<bool>,
     value: Vec<bool>,
     /// The values an op reads in its own rows.
@@ -597,7 +599,12 @@ impl Walk<'_> {
             let own = !spans_classes(op);
             let packed = packed_beside(op);
             let read = |&id: &ValueId| (id, (own && packed != Some(id)).then_some(k));
-            self.stack.extend(self.ins.iter().map(read));
+            // (other lanes' rows of a merge no lane of this class writes)
+            let written = |(id, reader): &(ValueId, Option<usize>)| {
+                reader.is_some() || written_in_class(self.trace, *id, self.word)
+            };
+            let reads = self.ins.iter().map(read).filter(written);
+            self.stack.extend(reads);
         }
     }
 }
@@ -881,7 +888,42 @@ mod tests {
         a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds();
         a_bound_every_arm_implies_holds_though_one_arm_drops_it();
         a_read_where_its_value_is_not_made_names_both_ops();
+        a_merge_other_lanes_pack_may_have_no_arm_here();
         the_words_swept_are_those_a_lane_may_hold();
+    }
+
+    /// Keys one stream's lanes make are packed with another's rows: a class of
+    /// the other writes none, whichever of two arms the first's lanes take.
+    fn a_merge_other_lanes_pack_may_have_no_arm_here() {
+        let mut b = Build::new();
+        let q = b.input();
+        let (plain, corrected) = (Guard::and(fact(0), !fact(1)), Guard::and(fact(0), fact(1)));
+        let arms = [plain, corrected].map(|arm| (b.op(q, arm.clone()), arm));
+        let keys = b.merge(&arms);
+        let node = b.trace.nodes.len() as u32;
+        let packed = b.value(Def::Op(node));
+        let pack = Gather::PackRows {
+            x: keys,
+            perm: q,
+            y: packed,
+        };
+        b.trace.nodes.push(Node {
+            op: pack.into(),
+            guard: Guard::Always,
+        });
+        b.out(packed);
+        b.resolve().expect("a lane that writes no key packs none");
+
+        // A gap among the arms its own lanes take is one still.
+        let gapped = Guard::and(arms[1].1.clone(), fact(2));
+        b.trace.values[keys.0 as usize].def =
+            Def::Merge(vec![arms[0].clone(), (arms[1].0, gapped)]);
+        let faults = b.resolve().expect_err("lanes of both facts have no arm");
+        let missed = Fault::Uncovered {
+            merge: keys,
+            word: 0b11,
+        };
+        assert_eq!(faults, vec![missed]);
     }
 
     fn the_words_swept_are_those_a_lane_may_hold() {

@@ -727,6 +727,32 @@ pub fn unpatchify(x: &Value, tgrid: &Value, p: [u32; 3], grid: &Value) -> Value 
     y
 }
 
+/// Each voxel row of `of`'s clip's row of `x`, one i32 a clip, as
+/// [`poem_ir::Conv::OfClip`]; `grid` boxes `of`'s rows.
+pub(crate) fn of_clip(x: &Value, grid: &Value, of: &Value) -> Value {
+    expect_grid("`conv::of_clip`'s grid", grid);
+    expect_voxels("`conv::of_clip`'s rows", of);
+    assert!(
+        matches!(x.ty(), Ty::Tensor { shape, dtype: Dtype::I32 } if shape[..] == [Dim::Clips]),
+        "`conv::of_clip` reads an i32 a clip, not {:?}",
+        x.ty()
+    );
+    let rec = x.rec();
+    let y = rec.fresh(Ty::Tensor {
+        shape: vec![of.rows()],
+        dtype: Dtype::I32,
+    });
+    rec.push(
+        Conv::OfClip {
+            x: x.id(),
+            grid: grid.id(),
+            y: y.id(),
+        },
+        &[x, grid],
+    );
+    y
+}
+
 /// Each token row's cell, as [`poem_ir::Conv::Cells`].
 #[must_use]
 pub fn cells(tgrid: &Value, positions: &Value, axis: u32) -> Value {

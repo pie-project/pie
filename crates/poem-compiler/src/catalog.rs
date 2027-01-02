@@ -959,10 +959,11 @@ impl Deployment {
 
     /// What the compiler decides of this deployment's weights that its
     /// import stores so: nothing where it does not trace. It costs a trace
-    /// and follows from the deployment's description alone, so each is
-    /// lowered once a process, keyed by its program's content.
+    /// and follows from the deployment's description and the adapters it holds
+    /// places for alone, so each is lowered once a process, keyed by its
+    /// program's content.
     pub fn lowering(&self, platform: Platform) -> poem::Lowering {
-        type Key = (String, String, Deploy, Platform);
+        type Key = (String, String, Deploy, Platform, BTreeMap<String, u32>);
         static LOWERED: LazyLock<std::sync::Mutex<std::collections::HashMap<Key, poem::Lowering>>> =
             LazyLock::new(Default::default);
         let key = (
@@ -970,6 +971,7 @@ impl Deployment {
             self.model.id.clone(),
             self.deploy.clone(),
             platform,
+            self.served.knobs.adapters.clone(),
         );
         if let Some(lowering) = LOWERED.lock().ok().and_then(|held| held.get(&key).cloned()) {
             return lowering;

@@ -1366,6 +1366,10 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
+            // (an adapter corrects a clip's rows on Metal alone)
+            Conv::OfClip { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.of_clip" })
+            }
             Conv::Cells {
                 tgrid,
                 positions,

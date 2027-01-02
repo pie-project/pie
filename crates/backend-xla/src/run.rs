@@ -819,6 +819,9 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
             Def::Input(RuntimeInput::Positions) => self.fire.positions,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
+            Def::Input(RuntimeInput::ClipAdapters) => {
+                panic!("value {at} reads its clips' adapters, which this backend stages none of")
+            }
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.unwrap_or_else(|| {
                     panic!(

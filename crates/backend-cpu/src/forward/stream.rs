@@ -66,6 +66,9 @@ pub struct Fire<'a> {
     /// The places of its cache each lane's rows read, a list a row, by the
     /// lane's place; empty where none states a mask.
     pub kv_masks: &'a [Option<LaneMask>],
+    /// The slot of the adapter each lane is computed with ([`Forward::bind_adapter`]),
+    /// by its place, below zero for none; empty where none is.
+    pub adapters: &'a [i32],
 }
 
 /// Each row's lane, by the axis a value's rows run over.
@@ -629,6 +632,7 @@ impl Forward {
                 v,
             }))
         };
+        let adapter = |lane: usize| fire.adapters.get(lane).copied().unwrap_or(-1);
         let mut vals: Vec<Option<Held>> = self.weights.clone();
         let held = rows.seats.iter().max().map_or(1, |&s| s + 1);
         if self.seats.len() < held {
@@ -758,8 +762,14 @@ impl Forward {
                     }
                 }
                 RuntimeInput::ReadoutRows => ints(readout.len(), 1, readout.clone()),
-                // (no lane is adapted)
-                RuntimeInput::AdapterRoutes => ints(n, 1, vec![-1; n]),
+                RuntimeInput::AdapterRoutes => {
+                    ints(n, 1, rows.token.iter().map(|&l| adapter(l)).collect())
+                }
+                RuntimeInput::ClipAdapters => {
+                    let clips = (0..lanes).filter(|&l| step.lanes[l].clip.is_some());
+                    let of: Vec<i32> = clips.map(adapter).collect();
+                    ints(of.len(), 1, of)
+                }
                 RuntimeInput::Mask | RuntimeInput::Geometry { .. } => Some(Held::Opaque),
                 ref input => match pictures.held(input) {
                     Some(held) => Some(held),
@@ -2851,6 +2861,20 @@ impl Run<'_> {
                     }
                 }
                 self.put(y, voxels, out)
+            }
+            Conv::OfClip { x, grid, y } => {
+                let (xs, boxes) = (self.ints(x)?, clips(self.ints(grid)?.v));
+                let mut out = vec![-1; total(&boxes)];
+                for (clip, of) in boxes.iter().zip(xs.v) {
+                    out[clip.off..clip.off + clip.rows()].fill(*of);
+                }
+                let rows = out.len();
+                self.vals[y.0 as usize] = Some(Held::Ints {
+                    rows,
+                    width: 1,
+                    v: out,
+                });
+                Ok(())
             }
             Conv::Cells {
                 tgrid,
