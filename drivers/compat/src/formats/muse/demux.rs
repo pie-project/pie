@@ -1,7 +1,7 @@
 //! The sampled tokens classified by the message they are in, by the
 //! recipient its header names: `self` is reasoning, `user` and `commentary`
 //! are content, and a message to anyone else, where the request has tools,
-//! holds calls. A header is never text. The model may leave a message with no
+//! holds calls. A header is never text. Spark may leave a message with no
 //! mark, writing the next one's `to=NAME<|message|>` right after its text.
 
 pub use inferlet::demux::Event;
@@ -144,7 +144,7 @@ impl Demux {
 
     /// Whether the text held back is a header whole.
     fn headed(&self) -> bool {
-        self.held.trim_end().len() > 3 && self.held.starts_with("to=")
+        self.spark && self.held.trim_end().len() > 3 && self.held.starts_with("to=")
     }
 
     /// What a message is, by its header (`assistant to=user`).

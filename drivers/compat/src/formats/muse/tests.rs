@@ -70,7 +70,7 @@ fn a_message_s_media_stand_in_its_order() {
 fn a_spark_reply_is_read_by_its_recipients() {
     use super::demux::{Demux, Event, Marks};
     const MARKS: [&str; 3] = ["<|start|>", "<|message|>", "<|eom|>"];
-    let read = |reply: &str| {
+    let read = |reply: &str, spark: bool| {
         let bytes = |token: u32| match token.checked_sub(256) {
             Some(mark) => MARKS[mark as usize].as_bytes().to_vec(),
             None => vec![token as u8],
@@ -80,7 +80,7 @@ fn a_spark_reply_is_read_by_its_recipients() {
             message: 257,
             eom: 258,
         };
-        let mut demux = Demux::new(bytes, marks, vec!["{}".into()], false).spark(true);
+        let mut demux = Demux::new(bytes, marks, vec!["{}".into()], false).spark(spark);
         let (mut events, mut rest) = (Vec::new(), reply);
         while !rest.is_empty() {
             let mark = MARKS.iter().position(|mark| rest.starts_with(mark));
@@ -128,8 +128,15 @@ fn a_spark_reply_is_read_by_its_recipients() {
         ),
     ] as [(String, _); 4]
     {
-        assert_eq!(read(&reply), want, "{reply}");
+        assert_eq!(read(&reply, true), want, "{reply}");
     }
+    let reasoning = format!("Example: `to=now{call}`.");
+    let reply = format!(" to=self<|message|>{reasoning}<|eom|><|start|>assistant to=now{call}");
+    assert_eq!(
+        read(&reply, false),
+        (reasoning, String::new(), vec![("now".into(), "{}".into())]),
+        "{reply}"
+    );
 }
 
 fn conversation() -> ChatRequest {
