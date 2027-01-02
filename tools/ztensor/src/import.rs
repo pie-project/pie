@@ -693,7 +693,8 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
             .count(),
     );
 
-    if !by_arch && source.path.is_dir() {
+    // (of a folder read by `--arch`, they are gathered with its files)
+    if !(by_arch && source.path.is_dir()) {
         let served = runtime::engine::load::deployment(deployment)?;
         match gather(&served.program().program, &source.path, fetch)? {
             Some(found) => beside.tokenizers = found.tokenizers,

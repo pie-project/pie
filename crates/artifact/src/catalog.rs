@@ -479,7 +479,7 @@ fn held_entry(
 /// The directories of importers the held entries are read by, each the
 /// `importers/` beside a models directory: the overlay's, then the shipped
 /// one's. An entry is read by the first holding its importer.
-pub(crate) fn importers() -> Vec<PathBuf> {
+fn importers() -> Vec<PathBuf> {
     let overlay = OVERLAID
         .read()
         .expect("the catalog overlay lock poisoned")
@@ -621,12 +621,12 @@ pub fn clear_program() {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     /// Held by each test reading the process's catalog: one overlaying it
     /// ([`set_overlay_dir`]) would otherwise show the others its entries.
-    pub(crate) fn catalog() -> std::sync::MutexGuard<'static, ()> {
+    fn catalog() -> std::sync::MutexGuard<'static, ()> {
         static CATALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
         CATALOG.lock().expect("the catalog lock is poisoned")
     }

@@ -8,6 +8,7 @@
 load("./lib/clip_text.poem", "read_clip")
 load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/staged.poem", "via")
+load("./lib/tokenizers.poem", "CLIP_TOKENIZER")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
 
 # Where Stability's single file keeps each part.
@@ -169,9 +170,8 @@ def checkpoints_of(c):
 def checkpoints(b, s, c):
     """The formats a release of the family is read in, onto the model of
     dimensions `c`."""
-    # A single file holds no tokenizer: the encoder reads CLIP's vocabulary,
-    # which pie ships (`importers/tokenizers/clip`).
-    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
+    # (a single file holds none)
+    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"], elsewhere = CLIP_TOKENIZER)
     b.leaves_out("the checker that blanks unsafe pictures", ["safety_checker/"])
     return checkpoints_of(c)
 

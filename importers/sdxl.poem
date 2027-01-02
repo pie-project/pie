@@ -8,6 +8,7 @@
 load("./lib/clip_text.poem", "read_clip", "read_open_clip")
 load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/staged.poem", "via")
+load("./lib/tokenizers.poem", "CLIP_TOKENIZER")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
 
 # Where Stability's single file keeps each part.
@@ -105,8 +106,12 @@ def checkpoints_of(c):
 
     def read_pipeline(reads, m):
         read_unet(reads, m.unet, diffusers_names(unet_prefix()))
-        read_clip(reads, m.te1, "te1." if has("te1.text_model.embeddings.token_embedding.weight") else "te.")
-        read_clip(reads, m.te2, "te2.")
+        if has("te1.text_model.embeddings.token_embedding.weight"):
+            read_clip(reads, m.te1, "te1.")
+        elif has("te.text_model.embeddings.token_embedding.weight"):
+            read_clip(reads, m.te1, "te.")
+        if has("te2.text_model.embeddings.token_embedding.weight"):
+            read_clip(reads, m.te2, "te2.")
         if has_prefix("vae."):
             read_vae(reads, m.vae, "vae.")
 
@@ -116,8 +121,10 @@ def checkpoints_of(c):
             if has(mark):
                 fail("this checkpoint states `{}`: it {}, and this program samples as SDXL Base does, predicting noise on its DDPM schedule; its pictures would be wrong".format(mark, what))
         read_unet(reads, m.unet, stability_names(at.unet, m.unet))
-        read_clip(reads, m.te1, at.te1)
-        read_open_clip(reads, m.te2, at.te2)
+        if has_prefix(at.te1):
+            read_clip(reads, m.te1, at.te1)
+        if has_prefix(at.te2):
+            read_open_clip(reads, m.te2, at.te2)
         if has_prefix(at.vae):
             read_vae(reads, m.vae, at.vae)
 
@@ -146,10 +153,9 @@ def checkpoints_of(c):
 def checkpoints(b, s, c):
     """The formats a release of the family is read in, onto the model of
     dimensions `c`."""
-    # A single file holds no tokenizer: both encoders read CLIP's vocabulary,
-    # which pie ships (`importers/tokenizers/clip`).
-    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
-    b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
+    # (a single file holds none)
+    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"], elsewhere = CLIP_TOKENIZER)
+    b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"], elsewhere = CLIP_TOKENIZER)
     return checkpoints_of(c)
 
 def precisions(target, _c):

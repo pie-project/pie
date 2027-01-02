@@ -720,6 +720,29 @@ fn sdxl_single_file() {
     reads_spelled("sdxl.poem", &[], |params| sdxl_spelled(params, true));
 }
 
+/// The one file holds no tokenizer: an import that may fetch nothing says
+/// which release holds it, and how it is laid beside the file.
+#[test]
+fn a_single_file_names_the_release_its_tokenizer_is_read_from() {
+    let release = sdxl_spelled(&params_of("sdxl.poem", &[]), true).written();
+    let cache = tempfile::tempdir().expect("an empty cache");
+    let import = std::process::Command::new(env!("CARGO_BIN_EXE_ztensor"))
+        .arg("--models-dir")
+        .arg(crate::common::models())
+        .args(["import", "--offline", "--dry-run", "--arch", "sdxl.poem"])
+        .arg(release.path().join("model.safetensors"))
+        .env("HF_HUB_CACHE", cache.path())
+        .output()
+        .expect("it runs");
+    let said = String::from_utf8_lossy(&import.stderr);
+    assert!(!import.status.success(), "{said}");
+    let fetch = "hf download openai/clip-vit-large-patch14 vocab.json merges.txt --revision";
+    assert!(said.contains(fetch), "{said}");
+    for path in ["tokenizer/vocab.json", "tokenizer_2/vocab.json"] {
+        assert!(said.contains(path), "{said}");
+    }
+}
+
 /// A tune that predicts velocity holds SDXL Base's weights and says what it
 /// is by one more tensor, named for it: it is refused, not read as Base.
 #[test]
