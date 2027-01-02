@@ -264,6 +264,7 @@ impl FireBindings {
             voxels: Some(crate::inputs::VoxelHandles {
                 payloads,
                 grid: boxes,
+                adapters: Some(ints(1)),
                 token_grid: Some(boxes),
                 slots: Vec::new(),
             }),
@@ -2525,6 +2526,14 @@ impl<'c> Run<'c> {
                 self.fire.adapter_routes.ok_or_else(|| {
                     run_fault(format!(
                         "value {at} reads this fire's adapter ids, which no lane of it \
+                         carried"
+                    ))
+                })?
+            }
+            Def::Input(RuntimeInput::ClipAdapters) => {
+                self.voxel_seat(at)?.adapters.ok_or_else(|| {
+                    run_fault(format!(
+                        "value {at} reads this fire's clips' adapters, which no lane of it \
                          carried"
                     ))
                 })?

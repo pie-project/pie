@@ -23,7 +23,8 @@ pub mod units;
 pub mod value;
 
 pub use check::classes::{
-    Class, ClassSet, ClassTable, Fault as ClassFault, fact_width, resolve_classes,
+    Class, ClassSet, ClassTable, Fault as ClassFault, MAX_FACT_WORDS, fact_width, fact_word_count,
+    resolve_classes,
 };
 pub use check::{Fault, check, checked};
 pub use cover::{

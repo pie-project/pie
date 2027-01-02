@@ -666,13 +666,21 @@ def _metal_lora_shrink_expand(call, dev):
     if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y") != rows or call.cols("y") != out_w or call.rows("y_out") != rows or call.rows("routes") != rows or call.cols("routes") != 1:
         return None
     rank = call.rows("bank_a")
-    if rank <= 0 or rank > 128 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
+    if rank <= 0 or rank > 512 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
         return None
     scaling = call.attr("scaling", 1.0)
+    # The rows a threadgroup corrects at once: as many as its memory holds the
+    # ranks of (`kLoraWaist`).
+    source = "lora.metal"
+    held = 32 if rank <= 128 else 16 if rank <= 256 else 8
+    if dev.tensor_ops and dt != dtype.f32 and rank <= 256 and in_w % 64 == 0 and out_w % 32 == 0:
+        source = "lora_mpp.metal"
+        entry = {dtype.bf16: "lora_correct_mpp_bf16", dtype.f16: "lora_correct_mpp_f16"}.get(dt)
+        held = 64 if rank <= 64 else held
     return launch(
-        source = "lora.metal",
+        source = source,
         entry = entry,
-        grid = [1, rows, 1],
+        grid = [1, (rows + held - 1) // held, 1],
         block = [256, 1, 1],
         args = [
             IN("x"),
@@ -685,6 +693,8 @@ def _metal_lora_shrink_expand(call, dev):
             i32_val(in_w),
             i32_val(out_w),
             i32_val(rank),
+            i32_val(rows),
+            i32_val(held),
         ],
     )
 

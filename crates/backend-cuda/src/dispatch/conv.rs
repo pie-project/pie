@@ -944,6 +944,10 @@ impl Run<'_> {
                     })
                 }
             }
+            // (an adapter corrects a clip's rows on Metal alone)
+            Conv::OfClip { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: "conv.of_clip" })
+            }
             Conv::Cells {
                 tgrid,
                 positions,

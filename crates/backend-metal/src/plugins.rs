@@ -331,13 +331,16 @@ impl LoadedMetalPacks {
             None => {
                 let slots = self.slots.get(&call.symbol);
                 let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
-                let computed =
-                    eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
-                        KernelError::Backend {
-                            op: "metal_poem_configure",
-                            detail: format!("configure() failed for `{}`: {e}", call.symbol),
-                        }
-                    })?;
+                let dev = DevSnapshot {
+                    tensor_ops: run.tuning().tensor_ops(),
+                    ..self.dev.clone()
+                };
+                let computed = eval_configure_variants(cfg, &call_snap, &dev).map_err(|e| {
+                    KernelError::Backend {
+                        op: "metal_poem_configure",
+                        detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                    }
+                })?;
                 if let Ok(mut g) = self.plans.lock() {
                     g.insert(cache_key, computed.clone());
                 }
@@ -1023,14 +1026,15 @@ fn call_fan(run: &Run<'_>, call: &BoundCall) -> u32 {
     }
 }
 
-/// What `configure(call, dev)` reads of a call, hashed: the spec, the bucket,
-/// the fan, each operand's id, width (or rows, for a column), and dtype, and
-/// every attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
+/// What `configure(call, dev)` reads of a call, hashed: the spec, whether the
+/// device has tensor ops, the bucket, the fan, each operand's id, width (or
+/// rows, for a column), and dtype, and every attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
 /// cached plan is the plan this call would configure.
 fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec_idx.hash(&mut h);
+    run.tuning().tensor_ops().hash(&mut h);
     bucket_rows.hash(&mut h);
     call_fan(run, call).hash(&mut h);
     call.symbol.hash(&mut h);

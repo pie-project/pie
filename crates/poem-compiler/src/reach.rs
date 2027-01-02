@@ -137,7 +137,9 @@ fn given(def: &Def, clip: usize) -> Held {
             InputAxis::Lane => Held::Nothing,
         },
         // (a lane's own)
-        RuntimeInput::Mask | RuntimeInput::AdapterRoutes => Held::Nothing,
+        RuntimeInput::Mask | RuntimeInput::AdapterRoutes | RuntimeInput::ClipAdapters => {
+            Held::Nothing
+        }
         RuntimeInput::Tokens
         | RuntimeInput::Patches
         | RuntimeInput::PatchRoutes

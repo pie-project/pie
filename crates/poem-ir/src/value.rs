@@ -308,7 +308,13 @@ pub enum RuntimeInput {
         kind: GeomKind,
     },
     ReadoutRows,
+    /// `[Tokens]` i32: each token row's lane's adapter, below zero for a lane
+    /// of none.
     AdapterRoutes,
+    /// `[Clips]` i32: each clip's lane's adapter, as
+    /// [`RuntimeInput::AdapterRoutes`]; its voxel rows read it through
+    /// [`crate::Conv::OfClip`].
+    ClipAdapters,
     /// `[Patches, _]` u8: each patch's pixels, `(row, column, channel)`. A
     /// lane's pictures lie in turn, a picture's patches block by block: the
     /// blocks row by row, and row by row within each.

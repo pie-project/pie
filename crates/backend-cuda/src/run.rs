@@ -2552,6 +2552,7 @@ impl<'c> Run<'c> {
                 RuntimeInput::Tokens | RuntimeInput::ReadoutRows | RuntimeInput::Positions => true,
                 RuntimeInput::Mask => self.fire.geometry.first().and_then(|s| s.mask).is_some(),
                 RuntimeInput::AdapterRoutes => self.fire.adapter_routes.is_some(),
+                RuntimeInput::ClipAdapters => false,
                 RuntimeInput::Patches => self.fire.patches.is_some(),
                 RuntimeInput::PatchSegments => self.fire.patch_segments.is_some(),
                 RuntimeInput::PatchRoutes => self.fire.patch_routes.is_some(),
@@ -2747,6 +2748,9 @@ impl<'c> Run<'c> {
                 seat.mask.unwrap_or_else(|| {
                     panic!("value {at} reads the mask bits, which this fire left unbound")
                 })
+            }
+            Def::Input(RuntimeInput::ClipAdapters) => {
+                panic!("value {at} reads its clips' adapters, which this backend stages none of")
             }
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.unwrap_or_else(|| {

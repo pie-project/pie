@@ -289,36 +289,22 @@ pub fn fact_width(trace: &Trace) -> usize {
         .map_or(0, |top| usize::from(top) + 1)
 }
 
-#[must_use = "the classes are P1's output; dropping them re-runs the sweep"]
-pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
+/// The most fact words a plan's classes are swept over.
+pub const MAX_FACT_WORDS: usize = 1 << 20;
+
+/// How many fact words `trace`'s classes are swept over: of a switch a lane
+/// holds one value, so its facts multiply them by its values and not by two
+/// each.
+#[must_use]
+pub fn fact_word_count(trace: &Trace) -> usize {
     let facts = fact_width(trace);
-    assert!(facts <= 20, "a plan over {facts} facts");
+    let choices = choices(facts, &switch_masks(trace, facts));
+    (choices.iter()).fold(1, |count, choices| count.saturating_mul(choices.len()))
+}
 
-    let mut guards: Vec<&Guard> = Vec::new();
-    let node_guard: Vec<usize> = trace
-        .nodes
-        .iter()
-        .map(|node| intern(&mut guards, &node.guard))
-        .collect();
-
-    let mut merges: Vec<ValueId> = Vec::new();
-    let mut merge_row: Vec<Option<usize>> = vec![None; trace.values.len()];
-    for (idx, decl) in trace.values.iter().enumerate() {
-        let Def::Merge(arms) = &decl.def else {
-            continue;
-        };
-        assert!(
-            arms.len() <= u8::MAX as usize + 1,
-            "merge v{idx} has {} arms; an arm is named by a u8",
-            arms.len(),
-        );
-        merge_row[idx] = Some(merges.len());
-        merges.push(ValueId(idx as u32));
-        for (_, cond) in arms {
-            intern(&mut guards, cond);
-        }
-    }
-
+/// Of each switch and partitioned axis `trace` guards on, its bits among the
+/// first `facts`, and whether they are all its values.
+fn switch_masks(trace: &Trace, facts: usize) -> Vec<(u64, bool)> {
     let mut switch_masks: Vec<(u64, bool)> = trace
         .facts
         .switches
@@ -351,16 +337,74 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             switch_masks.push((mask, present == axis.intervals()));
         }
     }
+    switch_masks
+}
+
+/// What a lane may hold of each fact that is no switch's, and of each switch.
+fn choices(facts: usize, switches: &[(u64, bool)]) -> Vec<Vec<u64>> {
+    let bits = |mask: u64| {
+        (0..64)
+            .map(|bit| 1u64 << bit)
+            .filter(move |bit| mask & bit != 0)
+    };
+    let held = switches.iter().fold(0, |held, (mask, _)| held | mask);
+    let all = u64::MAX.checked_shr(64 - facts as u32).unwrap_or(0);
+    let alone = bits(all & !held).map(|bit| vec![0, bit]);
+    let switched = switches.iter().map(|&(mask, asks_all)| {
+        let none = (!asks_all).then_some(0);
+        none.into_iter().chain(bits(mask)).collect()
+    });
+    alone.chain(switched).collect()
+}
+
+/// The words of `facts` bits a lane may hold, from the least up. Each of
+/// `switches` is the bits of one switch, of which a lane holds one, or none
+/// where the program does not ask for every value (`false`).
+fn fact_words(facts: usize, switches: &[(u64, bool)]) -> Vec<u64> {
+    let mut words = vec![0u64];
+    for choices in choices(facts, switches) {
+        let count = words.len() * choices.len();
+        assert!(count <= MAX_FACT_WORDS, "a plan over {count} fact words");
+        words = (words.iter())
+            .flat_map(|word| choices.iter().map(move |choice| word | choice))
+            .collect();
+    }
+    words.sort_unstable();
+    words
+}
+
+#[must_use = "the classes are P1's output; dropping them re-runs the sweep"]
+pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
+    let facts = fact_width(trace);
+
+    let mut guards: Vec<&Guard> = Vec::new();
+    let node_guard: Vec<usize> = trace
+        .nodes
+        .iter()
+        .map(|node| intern(&mut guards, &node.guard))
+        .collect();
+
+    let mut merges: Vec<ValueId> = Vec::new();
+    let mut merge_row: Vec<Option<usize>> = vec![None; trace.values.len()];
+    for (idx, decl) in trace.values.iter().enumerate() {
+        let Def::Merge(arms) = &decl.def else {
+            continue;
+        };
+        assert!(
+            arms.len() <= u8::MAX as usize + 1,
+            "merge v{idx} has {} arms; an arm is named by a u8",
+            arms.len(),
+        );
+        merge_row[idx] = Some(merges.len());
+        merges.push(ValueId(idx as u32));
+        for (_, cond) in arms {
+            intern(&mut guards, cond);
+        }
+    }
 
     let mut classes: Vec<Class> = Vec::new();
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
-    for word in 0..1u64 << facts {
-        if switch_masks.iter().any(|&(mask, all_declared)| {
-            let count = (word & mask).count_ones();
-            if all_declared { count != 1 } else { count > 1 }
-        }) {
-            continue;
-        }
+    for word in fact_words(facts, &switch_masks(trace, facts)) {
         let mut signature = vec![0u64; guards.len().div_ceil(64)];
         for (g, cond) in guards.iter().enumerate() {
             if cond.holds(word) {
@@ -417,6 +461,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
         let mut walk = Walk {
             trace,
             class: c,
+            word,
             node: vec![false; trace.nodes.len()],
             value: vec![false; trace.values.len()],
             read: vec![false; trace.values.len()],
@@ -519,6 +564,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
 struct Walk<'a> {
     trace: &'a Trace,
     class: usize,
+    word: u64,
     node: Vec<bool>,
     value: Vec<bool>,
     /// The values an op reads in its own rows.
@@ -553,7 +599,12 @@ impl Walk<'_> {
             let own = !spans_classes(op);
             let packed = packed_beside(op);
             let read = |&id: &ValueId| (id, (own && packed != Some(id)).then_some(k));
-            self.stack.extend(self.ins.iter().map(read));
+            // (other lanes' rows of a merge no lane of this class writes)
+            let written = |(id, reader): &(ValueId, Option<usize>)| {
+                reader.is_some() || written_in_class(self.trace, *id, self.word)
+            };
+            let reads = self.ins.iter().map(read).filter(written);
+            self.stack.extend(reads);
         }
     }
 }
@@ -837,6 +888,59 @@ mod tests {
         a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds();
         a_bound_every_arm_implies_holds_though_one_arm_drops_it();
         a_read_where_its_value_is_not_made_names_both_ops();
+        a_merge_other_lanes_pack_may_have_no_arm_here();
+        the_words_swept_are_those_a_lane_may_hold();
+    }
+
+    /// Keys one stream's lanes make are packed with another's rows: a class of
+    /// the other writes none, whichever of two arms the first's lanes take.
+    fn a_merge_other_lanes_pack_may_have_no_arm_here() {
+        let mut b = Build::new();
+        let q = b.input();
+        let (plain, corrected) = (Guard::and(fact(0), !fact(1)), Guard::and(fact(0), fact(1)));
+        let arms = [plain, corrected].map(|arm| (b.op(q, arm.clone()), arm));
+        let keys = b.merge(&arms);
+        let node = b.trace.nodes.len() as u32;
+        let packed = b.value(Def::Op(node));
+        let pack = Gather::PackRows {
+            x: keys,
+            perm: q,
+            y: packed,
+        };
+        b.trace.nodes.push(Node {
+            op: pack.into(),
+            guard: Guard::Always,
+        });
+        b.out(packed);
+        b.resolve().expect("a lane that writes no key packs none");
+
+        // A gap among the arms its own lanes take is one still.
+        let gapped = Guard::and(arms[1].1.clone(), fact(2));
+        b.trace.values[keys.0 as usize].def =
+            Def::Merge(vec![arms[0].clone(), (arms[1].0, gapped)]);
+        let faults = b.resolve().expect_err("lanes of both facts have no arm");
+        let missed = Fault::Uncovered {
+            merge: keys,
+            word: 0b11,
+        };
+        assert_eq!(faults, vec![missed]);
+    }
+
+    fn the_words_swept_are_those_a_lane_may_hold() {
+        // Bit 2 is of no switch; the program asks for each value of the first
+        // switch and not for each of the second.
+        let switches = [(0b11, true), (0b11000, false)];
+        let held = |word: &u64| {
+            let of = |mask: u64| (word & mask).count_ones();
+            of(0b11) == 1 && of(0b11000) <= 1
+        };
+        let each: Vec<u64> = (0..1 << 5).filter(held).collect();
+        assert_eq!(fact_words(5, &switches), each);
+        assert_eq!(fact_words(0, &[]), [0]);
+
+        // Forty facts of four switches are ten thousand words, not 2^40.
+        let wide: Vec<(u64, bool)> = (0..4).map(|n| (0x3ff << (10 * n), true)).collect();
+        assert_eq!(fact_words(40, &wide).len(), 10_000);
     }
 
     fn a_bound_every_arm_implies_holds_though_one_arm_drops_it() {

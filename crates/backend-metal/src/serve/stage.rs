@@ -1517,6 +1517,7 @@ impl Shell {
         }
 
         let mut voxel_grid: Vec<i32> = Vec::new();
+        let mut voxel_adapters: Vec<i32> = Vec::new();
         let mut voxel_slots: Vec<Vec<i32>> = vec![Vec::new(); widths.len()];
         let mut voxel_token_grid: Vec<i32> = Vec::new();
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
@@ -1566,6 +1567,9 @@ impl Shell {
                         narrow(u64::from(offset)),
                     ]);
                     let seated = &lanes[row.source as usize];
+                    if any_adapter {
+                        voxel_adapters.push(adapter_route(seated.adapter));
+                    }
                     let ids = self.pools.band_ids(&self.record_of(seated)?);
                     let mut at = 0usize;
                     for (band, &width) in voxel_slots.iter_mut().zip(&widths) {
@@ -1752,6 +1756,7 @@ impl Shell {
                 }),
                 voxels: (!voxel_grid.is_empty()).then_some(crate::inputs::VoxelFire {
                     grid: &voxel_grid,
+                    adapters: &voxel_adapters,
                     token_grid: &voxel_token_grid,
                     slots: &voxel_slots.concat(),
                     inputs: &voxel_ids,
@@ -3602,9 +3607,7 @@ impl Shell {
             });
         }
         if any_adapter {
-            let id = seated
-                .adapter
-                .map_or(-1, |id| i32::try_from(id).unwrap_or(-1));
+            let id = adapter_route(seated.adapter);
             adapter_routes.extend(std::iter::repeat_n(id, row.rows as usize));
         }
         // This lane's index: its seat was pushed above.
@@ -4181,4 +4184,9 @@ impl Fence {
             .map(|flight| flight.seq)
             .next()
     }
+}
+
+/// What a lane's rows read `adapter`'s planes by: its id, `-1` for none.
+fn adapter_route(adapter: Option<u32>) -> i32 {
+    adapter.map_or(-1, |id| i32::try_from(id).unwrap_or(-1))
 }

@@ -755,6 +755,7 @@ fn grids_of(trace: &poem_ir::Trace, runs: &dyn Fn(usize) -> bool) -> Vec<Option<
                 | Conv::MaxDown { y_grid, .. } => Some(*y_grid),
                 Conv::GroupNorm { grid, .. }
                 | Conv::CacheStore { grid, .. }
+                | Conv::OfClip { grid, .. }
                 | Conv::Unpatchify { grid, .. }
                 | Conv::Unwindows { grid, .. } => Some(*grid),
                 // (a window's rows lie by windows, no longer as a clip's)

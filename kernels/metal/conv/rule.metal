@@ -75,6 +75,20 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
   }
 }
 
+// Each row's clip's value of `x`, -1 at a row of no clip. `base`: `y`'s row 0 in `grid`'s
+// fire-wide rows.
+[[kernel]] void of_clip(
+    const device int* x               [[buffer(0)]],
+    const device int* grid            [[buffer(1)]],
+    device int* y                     [[buffer(2)]],
+    const constant int& clips         [[buffer(3)]],
+    const constant int& base          [[buffer(4)]],
+    uint gid                          [[thread_position_in_grid]]) {
+  SpatialClip g;
+  const int clip = clip_of(grid, clips, int(gid) + base, g);
+  y[gid] = clip < 0 ? -1 : x[clip];
+}
+
 // A row of a `tgrid` clip gets its patch's (t, h, w) and the clip's size in the last three
 // columns, any other row positions[row] in column `axis`. `base`: `y`'s row 0 in `tgrid`'s
 // fire-wide rows (a segmented fire's window starts later).

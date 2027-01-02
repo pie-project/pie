@@ -421,6 +421,8 @@ pub struct DevSnapshot {
     pub warp_block_scale: bool,
     /// Maximum supported 1D CTA cluster size on this device (`1` on pre-SM90, `8` on consumer SM120, up to `16` on SM90/SM100).
     pub max_cluster: u32,
+    /// Whether the GPU multiplies on Metal 4's tensor ops (Apple10 on).
+    pub tensor_ops: bool,
 }
 
 impl Default for DevSnapshot {
@@ -440,6 +442,7 @@ impl Default for DevSnapshot {
             tcgen05: false,
             warp_block_scale: false,
             max_cluster: 1,
+            tensor_ops: false,
         }
     }
 }
@@ -622,6 +625,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
             "tcgen05" => Some(Star::new_bool(self.0.tcgen05)),
             "warp_block_scale" => Some(Star::new_bool(self.0.warp_block_scale)),
             "max_cluster" => Some(heap.alloc(self.0.max_cluster.max(1) as i32)),
+            "tensor_ops" => Some(Star::new_bool(self.0.tensor_ops)),
             _ => None,
         }
     }
@@ -643,6 +647,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "tcgen05"
                 | "warp_block_scale"
                 | "max_cluster"
+                | "tensor_ops"
         )
     }
 }

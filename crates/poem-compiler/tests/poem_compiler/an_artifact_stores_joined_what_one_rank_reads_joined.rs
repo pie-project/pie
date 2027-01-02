@@ -15,7 +15,7 @@ use checkpoint::file::read::parse_metadata;
 use checkpoint::plan::{StorageTarget, compile_streaming};
 use checkpoint::types::BackendKind;
 use poem::{Join, Platform, Weight};
-use poem_compiler::catalog::Deployment;
+use poem_compiler::catalog::{Deployment, lowering_of};
 use poem_compiler::testing::{deployment, with};
 
 const LLAMA: &str = "llama(size=mistral_7b_v0p1,layers=1,hidden=128,q_heads=8,kv_heads=2,head_dim=16,inter=128,vocab=512)";
@@ -109,6 +109,26 @@ fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("stored_joined_{}_{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+/// What a load with adapters stores is not what its program does without
+/// them, whichever was lowered first: a correction stands between a gated
+/// unit's halves and the unit, which then reads no rows of both interleaved.
+#[test]
+fn a_program_with_places_for_adapters_is_lowered_for_itself() {
+    let plain = deployment(&format!("{LLAMA}-bf16-kv-bf16"));
+    let s = plain.program();
+    let linears = s
+        .program
+        .linears(Platform::Metal, &s.knobs)
+        .expect("its linears");
+    let adapted = plain.adapting(linears.into_iter().map(|path| (path, 4)).collect());
+    let held = [&plain, &adapted].map(|d| d.lowering(Platform::Metal));
+    assert_ne!(held[0].interleaved, held[1].interleaved);
+    for (d, held) in [&plain, &adapted].into_iter().zip(held) {
+        let trace = d.recorded(Platform::Metal).expect("it records");
+        assert_eq!(held, lowering_of(&trace, d.deploy.tp));
+    }
 }
 
 #[test]

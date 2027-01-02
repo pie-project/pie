@@ -1275,6 +1275,13 @@ impl Run<'_> {
                     bases,
                 )
             }
+            Conv::OfClip { x, grid, y } => conv::rule::of_clip(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                self.tensor(*y)?,
+                self.grid_base(*grid, *y)?,
+            ),
             Conv::Cells {
                 tgrid,
                 positions,

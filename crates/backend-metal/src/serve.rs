@@ -1057,7 +1057,9 @@ impl Classes {
             op.inputs(&mut ins);
             ins.iter()
                 .any(|v| match trace.values.get(v.0 as usize).map(|d| &d.def) {
-                    Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
+                    Some(Def::Input(RuntimeInput::AdapterRoutes | RuntimeInput::ClipAdapters)) => {
+                        true
+                    }
                     Some(Def::Bank(b)) => trace
                         .banks
                         .get(*b as usize)
